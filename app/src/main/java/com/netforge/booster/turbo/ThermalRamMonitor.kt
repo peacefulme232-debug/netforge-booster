@@ -189,7 +189,7 @@ class ThermalRamMonitor(
         }
 
         /**
-         * Parses raw lines from `/sys/class/thermal/thermal_zone*/temp`.
+         * Parses raw lines from `/sys/class/thermal/thermal_zone[N]/temp`.
          * Handles both millidegrees Celsius (e.g. 42500 -> 42.5°C) and whole degrees (e.g. 43 -> 43.0°C),
          * ignoring invalid/negative or unrealistic sensor readings outside [10°C, 115°C].
          */
