@@ -36,10 +36,12 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -50,6 +52,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -61,6 +64,13 @@ import com.netforge.booster.net.BoostOptions
 import com.netforge.booster.net.NetForgeTunnelManager
 import com.netforge.booster.net.ScannedEndpoint
 import com.netforge.booster.net.WarpProfile
+import com.netforge.booster.turbo.CellularRadioMode
+import com.netforge.booster.turbo.DeviceHealthSnapshot
+import com.netforge.booster.turbo.ShizukuState
+import com.netforge.booster.turbo.ShizukuStatus
+import com.netforge.booster.turbo.ThermalSeverity
+import com.netforge.booster.turbo.TurboEngineManager
+import com.netforge.booster.turbo.TurboUiState
 import com.netforge.booster.ui.theme.BorderSubtle
 import com.netforge.booster.ui.theme.NeonCyan
 import com.netforge.booster.ui.theme.NetForgeTheme
@@ -93,7 +103,19 @@ fun CoreReadyScreen() {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     val tunnelManager = remember(context) { NetForgeTunnelManager.getInstance(context) }
+    val turboManager = remember(context) { TurboEngineManager.getInstance(context) }
+
     val telemetry by tunnelManager.telemetry.collectAsState()
+    val shizukuState by turboManager.shizukuState.collectAsState()
+    val health by turboManager.healthSnapshot.collectAsState()
+    val turboState by turboManager.turboState.collectAsState()
+
+    DisposableEffect(turboManager) {
+        turboManager.start()
+        onDispose {
+            turboManager.stopMonitoring()
+        }
+    }
 
     var isBusy by remember { mutableStateOf(false) }
     var statusLog by remember { mutableStateOf("Idle — ready to register WARP & scan Anycast routes.") }
@@ -176,12 +198,12 @@ fun CoreReadyScreen() {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 28.dp),
+                    .padding(horizontal = 20.dp, vertical = 24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Box(
                     modifier = Modifier
-                        .size(56.dp)
+                        .size(52.dp)
                         .clip(CircleShape)
                         .background(NeonCyan.copy(alpha = 0.12f))
                         .border(1.5.dp, NeonCyan.copy(alpha = 0.6f), CircleShape),
@@ -191,14 +213,14 @@ fun CoreReadyScreen() {
                         imageVector = Icons.Rounded.Bolt,
                         contentDescription = "NetForge Core",
                         tint = NeonCyan,
-                        modifier = Modifier.size(30.dp),
+                        modifier = Modifier.size(28.dp),
                     )
                 }
 
-                Spacer(modifier = Modifier.height(18.dp))
+                Spacer(modifier = Modifier.height(14.dp))
 
                 Text(
-                    text = "NETFORGE // CORE READY",
+                    text = "NETFORGE // TURBO CORE",
                     color = NeonCyan,
                     fontSize = 20.sp,
                     fontWeight = FontWeight.Bold,
@@ -207,29 +229,30 @@ fun CoreReadyScreen() {
                     textAlign = TextAlign.Center,
                 )
 
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(6.dp))
 
                 Text(
-                    text = "Phase 2 Engine Active — WARP + Anycast Scanner + WireGuard Split-Tunnel",
+                    text = "Phase 3 Active — WARP Split-Tunnel + Non-Root Shizuku Turbo Module",
                     color = TextPrimary,
-                    fontSize = 13.sp,
-                    lineHeight = 19.sp,
+                    fontSize = 12.sp,
+                    lineHeight = 18.sp,
                     textAlign = TextAlign.Center,
                 )
 
-                Spacer(modifier = Modifier.height(18.dp))
+                Spacer(modifier = Modifier.height(14.dp))
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
                 ) {
-                    ModuleStatusChip(label = "WIREGUARD")
-                    ModuleStatusChip(label = "SHIZUKU")
-                    ModuleStatusChip(label = "ROOM")
+                    ModuleStatusChip(label = "WIREGUARD", active = telemetry.state == Tunnel.State.UP)
+                    ModuleStatusChip(label = "SHIZUKU", active = shizukuState.status == ShizukuStatus.READY)
+                    ModuleStatusChip(label = "ROOM", active = true)
                 }
 
-                Spacer(modifier = Modifier.height(20.dp))
+                Spacer(modifier = Modifier.height(18.dp))
 
+                // Phase 2 Network Engine Controls
                 Button(
                     onClick = {
                         coroutineScope.launch {
@@ -284,7 +307,7 @@ fun CoreReadyScreen() {
                     )
                 }
 
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(8.dp))
 
                 val isTunnelUp = telemetry.state == Tunnel.State.UP
                 OutlinedButton(
@@ -347,7 +370,7 @@ fun CoreReadyScreen() {
                     }
                 }
 
-                Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(12.dp))
 
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
@@ -387,10 +410,40 @@ fun CoreReadyScreen() {
                 }
 
                 Spacer(modifier = Modifier.height(18.dp))
-
                 HorizontalDivider(color = BorderSubtle, thickness = 1.dp)
+                Spacer(modifier = Modifier.height(16.dp))
+
+                // Phase 3: Shizuku Turbo Module Section
+                TurboModuleSection(
+                    shizukuState = shizukuState,
+                    health = health,
+                    turboState = turboState,
+                    onConnectShizuku = {
+                        coroutineScope.launch { turboManager.connectShizuku() }
+                    },
+                    onToggleGpuRelief = {
+                        coroutineScope.launch { turboManager.toggleGpuRelief() }
+                    },
+                    onToggleLockdown = {
+                        coroutineScope.launch { turboManager.toggleBackgroundLockdown() }
+                    },
+                    onSelectRadioMode = { mode ->
+                        coroutineScope.launch { turboManager.setCellularRadioMode(mode) }
+                    },
+                    onOpenRadioInfo = {
+                        turboManager.openRadioInfo(context)
+                    },
+                    onEngageFullTurbo = {
+                        coroutineScope.launch { turboManager.engageFullTurbo() }
+                    },
+                    onRestoreAll = {
+                        coroutineScope.launch { turboManager.restoreAll() }
+                    },
+                )
 
                 Spacer(modifier = Modifier.height(16.dp))
+                HorizontalDivider(color = BorderSubtle, thickness = 1.dp)
+                Spacer(modifier = Modifier.height(14.dp))
 
                 PackageSdkBadge()
             }
@@ -399,11 +452,293 @@ fun CoreReadyScreen() {
 }
 
 @Composable
-private fun ModuleStatusChip(label: String) {
+private fun TurboModuleSection(
+    shizukuState: ShizukuState,
+    health: DeviceHealthSnapshot,
+    turboState: TurboUiState,
+    onConnectShizuku: () -> Unit,
+    onToggleGpuRelief: () -> Unit,
+    onToggleLockdown: () -> Unit,
+    onSelectRadioMode: (CellularRadioMode) -> Unit,
+    onOpenRadioInfo: () -> Unit,
+    onEngageFullTurbo: () -> Unit,
+    onRestoreAll: () -> Unit,
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text(
+            text = "SHIZUKU TURBO MODULE (NON-ROOT)",
+            color = NeonCyan,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Bold,
+            fontFamily = FontFamily.Monospace,
+            letterSpacing = 1.1.sp,
+        )
+
+        // Live Thermal & RAM Monitor Card
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+            color = ObsidianBackground,
+            border = BorderStroke(1.dp, BorderSubtle),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                val severityColor = when (health.thermalSeverity) {
+                    ThermalSeverity.COOL -> NeonCyan
+                    ThermalSeverity.WARM -> Color(0xFFFFD166)
+                    ThermalSeverity.HOT -> Color(0xFFFF8C42)
+                    ThermalSeverity.THROTTLING -> Color(0xFFFF4D6D)
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val cpuStr = health.cpuTempC?.let {
+                        String.format(Locale.US, " | CPU %.1f°C", it)
+                    } ?: ""
+                    Text(
+                        text = String.format(Locale.US, "THERMAL: BAT %.1f°C%s", health.batteryTempC, cpuStr),
+                        color = TextPrimary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                    Text(
+                        text = health.thermalSeverity.label,
+                        color = severityColor,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+
+                Text(
+                    text = "RAM: ${health.usedRamMb} / ${health.totalRamMb} MB (${health.ramUsedPercent}%) • Status: ${health.thermalStatusLabel}",
+                    color = TextSecondary,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
+
+                LinearProgressIndicator(
+                    progress = { (health.ramUsedPercent / 100f).coerceIn(0f, 1f) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(3.dp)),
+                    color = NeonCyan,
+                    trackColor = ObsidianSurfaceElevated,
+                )
+            }
+        }
+
+        // Shizuku Bridge Action Button
+        OutlinedButton(
+            onClick = onConnectShizuku,
+            enabled = !turboState.isBusy,
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(
+                1.dp,
+                if (shizukuState.status == ShizukuStatus.READY) NeonCyan else BorderSubtle,
+            ),
+        ) {
+            val label = when (shizukuState.status) {
+                ShizukuStatus.READY -> "Shizuku Connected (UID ${shizukuState.shizukuUid}) • Re-Verify"
+                ShizukuStatus.PERMISSION_REQUIRED -> "Grant Shizuku Permission"
+                ShizukuStatus.BINDING -> "Bind Shizuku Turbo Shell"
+                ShizukuStatus.NOT_RUNNING -> "Check / Connect Shizuku"
+                ShizukuStatus.ERROR -> "Retry Shizuku Connection"
+            }
+            Text(
+                text = label,
+                color = if (shizukuState.status == ShizukuStatus.READY) NeonCyan else TextPrimary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+            )
+        }
+
+        // GPU Relief & Background Lockdown Row
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedButton(
+                onClick = onToggleGpuRelief,
+                enabled = !turboState.isBusy,
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, if (turboState.gpuReliefActive) NeonCyan else BorderSubtle),
+            ) {
+                Text(
+                    text = if (turboState.gpuReliefActive) "GPU Relief: ON" else "GPU Relief: OFF",
+                    color = if (turboState.gpuReliefActive) NeonCyan else TextPrimary,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
+
+            OutlinedButton(
+                onClick = onToggleLockdown,
+                enabled = !turboState.isBusy,
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, if (turboState.lockdownActive) NeonCyan else BorderSubtle),
+            ) {
+                Text(
+                    text = if (turboState.lockdownActive) {
+                        "Lockdown (${turboState.lockedAppCount})"
+                    } else {
+                        "App Lockdown"
+                    },
+                    color = if (turboState.lockdownActive) NeonCyan else TextPrimary,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
+        }
+
+        // Safe Cellular Radio Lock Row
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            RadioModeButton(
+                label = "Auto",
+                selected = turboState.radioMode == CellularRadioMode.AUTO_DEFAULT,
+                enabled = !turboState.isBusy,
+                modifier = Modifier.weight(1f),
+                onClick = { onSelectRadioMode(CellularRadioMode.AUTO_DEFAULT) },
+            )
+            RadioModeButton(
+                label = "LTE Lock",
+                selected = turboState.radioMode == CellularRadioMode.LTE_ONLY_SAFE,
+                enabled = !turboState.isBusy,
+                modifier = Modifier.weight(1f),
+                onClick = { onSelectRadioMode(CellularRadioMode.LTE_ONLY_SAFE) },
+            )
+            RadioModeButton(
+                label = "5G+LTE",
+                selected = turboState.radioMode == CellularRadioMode.NR_LTE_STABLE,
+                enabled = !turboState.isBusy,
+                modifier = Modifier.weight(1f),
+                onClick = { onSelectRadioMode(CellularRadioMode.NR_LTE_STABLE) },
+            )
+        }
+
+        // Full Turbo / Restore All / RadioInfo Row
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Button(
+                onClick = onEngageFullTurbo,
+                enabled = !turboState.isBusy,
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = NeonCyan,
+                    contentColor = ObsidianBackground,
+                ),
+            ) {
+                Text(
+                    text = "Engage Turbo",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
+
+            OutlinedButton(
+                onClick = onRestoreAll,
+                enabled = !turboState.isBusy,
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, BorderSubtle),
+            ) {
+                Text(
+                    text = "Restore All",
+                    color = TextPrimary,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
+        }
+
+        OutlinedButton(
+            onClick = onOpenRadioInfo,
+            enabled = !turboState.isBusy,
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(10.dp),
+            border = BorderStroke(1.dp, BorderSubtle),
+        ) {
+            Text(
+                text = "Open Android RadioInfo (*#*#4636#*#*)",
+                color = TextSecondary,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+            )
+        }
+
+        // Turbo Status Readout
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(10.dp),
+            color = ObsidianBackground,
+            border = BorderStroke(1.dp, BorderSubtle),
+        ) {
+            Text(
+                text = turboState.lastMessage,
+                color = TextSecondary,
+                fontSize = 10.sp,
+                lineHeight = 15.sp,
+                fontFamily = FontFamily.Monospace,
+                modifier = Modifier.padding(10.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun RadioModeButton(
+    label: String,
+    selected: Boolean,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    OutlinedButton(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = modifier,
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.dp, if (selected) NeonCyan else BorderSubtle),
+    ) {
+        Text(
+            text = label,
+            color = if (selected) NeonCyan else TextSecondary,
+            fontSize = 10.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+            fontFamily = FontFamily.Monospace,
+        )
+    }
+}
+
+@Composable
+private fun ModuleStatusChip(label: String, active: Boolean = true) {
     Surface(
         shape = RoundedCornerShape(8.dp),
         color = ObsidianSurfaceElevated,
-        border = BorderStroke(1.dp, BorderSubtle),
+        border = BorderStroke(1.dp, if (active) NeonCyan.copy(alpha = 0.5f) else BorderSubtle),
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
@@ -412,13 +747,13 @@ private fun ModuleStatusChip(label: String) {
             Icon(
                 imageVector = Icons.Rounded.CheckCircle,
                 contentDescription = null,
-                tint = NeonCyan,
+                tint = if (active) NeonCyan else TextSecondary,
                 modifier = Modifier.size(13.dp),
             )
             Spacer(modifier = Modifier.width(5.dp))
             Text(
                 text = label,
-                color = TextPrimary,
+                color = if (active) TextPrimary else TextSecondary,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
                 fontFamily = FontFamily.Monospace,
