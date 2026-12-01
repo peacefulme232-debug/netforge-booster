@@ -115,6 +115,48 @@ class GroqCoachClient(
         finalReport
     }
 
+    suspend fun testConnection(apiKey: String, model: String): Result<String> =
+        withContext(Dispatchers.IO) {
+            val trimmedKey = apiKey.trim()
+            val resolvedModel = model.trim().ifBlank { DEFAULT_MODEL }
+            saveConfig(trimmedKey, resolvedModel)
+            if (trimmedKey.isBlank()) {
+                return@withContext Result.failure(
+                    IllegalArgumentException("API key cleared — Offline Rookie Analyzer active."),
+                )
+            }
+            runCatching {
+                val payload = GroqChatRequest(
+                    model = resolvedModel,
+                    messages = listOf(
+                        GroqChatMessage(
+                            role = "user",
+                            content = "Reply with OK in 2 words.",
+                        ),
+                    ),
+                    temperature = 0.0,
+                    maxTokens = 16,
+                )
+                val body = json.encodeToString(payload).toRequestBody(JSON_MEDIA_TYPE)
+                val request = Request.Builder()
+                    .url(GROQ_CHAT_URL)
+                    .addHeader("Authorization", "Bearer $trimmedKey")
+                    .addHeader("Content-Type", "application/json")
+                    .post(body)
+                    .build()
+
+                okHttpClient.newCall(request).execute().use { response ->
+                    val raw = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        throw IllegalStateException("HTTP ${response.code}: ${response.message.ifBlank { raw.take(120) }}")
+                    }
+                    val parsed = runCatching { json.decodeFromString<GroqChatResponse>(raw) }.getOrNull()
+                    val reply = parsed?.choices?.firstOrNull()?.message?.content?.trim().orEmpty()
+                    "HTTP ${response.code} OK ($resolvedModel): ${reply.ifBlank { "Connected" }}"
+                }
+            }
+        }
+
     private fun requestGroqDiagnosis(
         apiKey: String,
         model: String,

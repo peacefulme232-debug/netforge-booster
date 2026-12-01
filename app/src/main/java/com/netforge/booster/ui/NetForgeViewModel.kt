@@ -1,0 +1,880 @@
+package com.netforge.booster.ui
+
+import android.app.Application
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.netforge.booster.NetForgeApp
+import com.netforge.booster.ai.GroqCoachClient
+import com.netforge.booster.ai.MatchPhase
+import com.netforge.booster.data.MatchSessionEntity
+import com.netforge.booster.hud.FloatingHudService
+import com.netforge.booster.net.BoostOptions
+import com.netforge.booster.net.ScannedEndpoint
+import com.netforge.booster.net.WarpProfile
+import com.netforge.booster.turbo.CellularRadioMode
+import com.netforge.booster.turbo.ShizukuStatus
+import com.netforge.booster.turbo.ThermalSeverity
+import com.wireguard.android.backend.Tunnel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+enum class PowerMode(val displayName: String, val subtitle: String) {
+    UNCHAINED("UNCHAINED", "300ms probes • Low-latency locks • Zero throttle"),
+    SMART_COMBAT("SMART COMBAT", "300ms in-match • 1500ms in lobby"),
+    THERMAL_GUARD("THERMAL GUARD", "Full routing • Auto 0.85x GPU relief >= 41°C"),
+}
+
+enum class TunnelDisplayState {
+    DISCONNECTED,
+    CONNECTING,
+    CONNECTED,
+    REROUTING,
+}
+
+data class DeviceHealthUi(
+    val batteryTempC: Float = 0f,
+    val availableRamMb: Long = 0L,
+    val totalRamMb: Long = 0L,
+    val usedRamMb: Long = 0L,
+    val ramUsedPercent: Int = 0,
+    val thermalSeverity: ThermalSeverity = ThermalSeverity.COOL,
+    val isThermalWarning: Boolean = false,
+)
+
+data class InstalledAppInfo(
+    val packageName: String,
+    val label: String,
+)
+
+data class NetForgeUiState(
+    // Tunnel & Live Telemetry
+    val tunnelState: TunnelDisplayState = TunnelDisplayState.DISCONNECTED,
+    val activeEndpoint: String = "",
+    val pingMs: Double = 0.0,
+    val jitterMs: Double = 0.0,
+    val jitterHistory: List<Double> = emptyList(),
+    val failoverCount: Int = 0,
+    val routeTrustScore: Int = 100,
+    val topScannedRoutes: List<ScannedEndpoint> = emptyList(),
+    val isScanningRoutes: Boolean = false,
+    val splitTunnelSummary: String = "",
+    val statusMessage: String = "Standing by — tap Reactor to engage split-tunnel boost.",
+
+    // Device Health, Shizuku & Battery
+    val deviceHealth: DeviceHealthUi = DeviceHealthUi(),
+    val shizukuStatus: ShizukuStatus = ShizukuStatus.NOT_RUNNING,
+    val shizukuMessage: String = "Shizuku not running.",
+    val isBatteryUnrestricted: Boolean = true,
+    val isBatteryBannerDismissed: Boolean = false,
+    val thermalGuardTriggered: Boolean = false,
+    val turboBusy: Boolean = false,
+
+    // Persisted Settings
+    val powerMode: PowerMode = PowerMode.SMART_COMBAT,
+    val targetPackage: String = BoostOptions.DEFAULT_GAME_PACKAGE,
+    val targetAppLabel: String = DEFAULT_GAME_LABEL,
+    val gpuDownscale: String = "1.0",
+    val shizukuGpuEnabled: Boolean = false,
+    val radioLockMode: CellularRadioMode = CellularRadioMode.AUTO_DEFAULT,
+    val floatingHudEnabled: Boolean = false,
+    val mtu: Int = BoostOptions.DEFAULT_MTU,
+    val groqApiKey: String = "",
+    val groqModel: String = GroqCoachClient.DEFAULT_MODEL,
+
+    // Match Lab & AI Coach
+    val matchPhase: MatchPhase = MatchPhase.IDLE,
+    val liveMatchSeconds: Int = 0,
+    val matchSessions: List<MatchSessionEntity> = emptyList(),
+    val selectedSessionId: Long? = null,
+    val isAnalyzingMatch: Boolean = false,
+    val isTestingAi: Boolean = false,
+    val aiTestResult: String? = null,
+    val warpStatusMessage: String? = null,
+)
+
+class NetForgeViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val appContext = application.applicationContext
+    private val container = (application as NetForgeApp).container
+
+    private val _uiState = MutableStateFlow(
+        NetForgeUiState(
+            isBatteryUnrestricted = checkBatteryUnrestricted(),
+        ),
+    )
+    val uiState: StateFlow<NetForgeUiState> = _uiState.asStateFlow()
+
+    private var cachedProfile: WarpProfile? = null
+    private var fastestDns: String = "1.1.1.1"
+    private var thermalGuardAutoAppliedForBoost = false
+    private var pendingHudAfterOverlayGrant = false
+
+    init {
+        container.turboManager.start()
+        container.matchCoordinator.start()
+        observeSettings()
+        observeGroqCredentials()
+        observeTunnelTelemetry()
+        observeTurboAndHealth()
+        observeMatchIntelligence()
+        observeHudState()
+    }
+
+    private fun observeSettings() {
+        viewModelScope.launch {
+            container.settingsDataStore.data.collectLatest { prefs ->
+                val modeName = prefs[KEY_POWER_MODE] ?: PowerMode.SMART_COMBAT.name
+                val powerMode = PowerMode.entries.firstOrNull { it.name == modeName }
+                    ?: PowerMode.SMART_COMBAT
+                val targetPkg = prefs[KEY_TARGET_PACKAGE]?.takeIf { it.isNotBlank() }
+                    ?: BoostOptions.DEFAULT_GAME_PACKAGE
+                val targetLabel = prefs[KEY_TARGET_APP_LABEL]?.takeIf { it.isNotBlank() }
+                    ?: resolveAppLabel(targetPkg)
+                val gpuDownscale = prefs[KEY_GPU_DOWNSCALE]?.takeIf { it in setOf("1.0", "0.85", "0.75") }
+                    ?: "1.0"
+                val shizukuGpuEnabled = prefs[KEY_SHIZUKU_GPU_ENABLED] ?: false
+                val radioModeName = prefs[KEY_RADIO_LOCK_MODE] ?: CellularRadioMode.AUTO_DEFAULT.name
+                val radioMode = CellularRadioMode.entries.firstOrNull { it.name == radioModeName }
+                    ?: CellularRadioMode.AUTO_DEFAULT
+                val hudEnabled = prefs[KEY_FLOATING_HUD_ENABLED] ?: false
+                val mtu = (prefs[KEY_MTU] ?: BoostOptions.DEFAULT_MTU).coerceIn(MIN_MTU, MAX_MTU)
+
+                container.matchCoordinator.activePowerModeLabel = powerMode.name
+
+                _uiState.update { state ->
+                    state.copy(
+                        powerMode = powerMode,
+                        targetPackage = targetPkg,
+                        targetAppLabel = targetLabel,
+                        gpuDownscale = gpuDownscale,
+                        shizukuGpuEnabled = shizukuGpuEnabled,
+                        radioLockMode = radioMode,
+                        floatingHudEnabled = hudEnabled,
+                        mtu = mtu,
+                    )
+                }
+                applyDynamicWatchdogInterval(powerMode, _uiState.value.matchPhase)
+            }
+        }
+    }
+
+    private fun observeGroqCredentials() {
+        viewModelScope.launch {
+            val savedKey = container.groqCoachClient.getSavedApiKey()
+            val savedModel = container.groqCoachClient.getSavedModel()
+            _uiState.update { state ->
+                state.copy(
+                    groqApiKey = savedKey,
+                    groqModel = savedModel,
+                )
+            }
+        }
+    }
+
+    private fun observeTunnelTelemetry() {
+        viewModelScope.launch {
+            container.tunnelManager.telemetry.collect { telemetry ->
+                _uiState.update { prev ->
+                    val displayState = when {
+                        prev.tunnelState == TunnelDisplayState.REROUTING -> TunnelDisplayState.REROUTING
+                        prev.tunnelState == TunnelDisplayState.CONNECTING && telemetry.state != Tunnel.State.UP ->
+                            TunnelDisplayState.CONNECTING
+                        telemetry.state == Tunnel.State.UP -> TunnelDisplayState.CONNECTED
+                        else -> TunnelDisplayState.DISCONNECTED
+                    }
+
+                    val updatedHistory = if (telemetry.state == Tunnel.State.UP && telemetry.pingMs > 0.0) {
+                        (prev.jitterHistory + telemetry.jitterMs).takeLast(MAX_JITTER_HISTORY)
+                    } else if (telemetry.state != Tunnel.State.UP) {
+                        emptyList()
+                    } else {
+                        prev.jitterHistory
+                    }
+
+                    if (telemetry.state != Tunnel.State.UP) {
+                        thermalGuardAutoAppliedForBoost = false
+                    }
+
+                    prev.copy(
+                        tunnelState = displayState,
+                        activeEndpoint = telemetry.activeEndpoint,
+                        pingMs = telemetry.pingMs,
+                        jitterMs = telemetry.jitterMs,
+                        jitterHistory = updatedHistory,
+                        failoverCount = telemetry.failoverCount,
+                        routeTrustScore = telemetry.trustScore,
+                        splitTunnelSummary = telemetry.splitTunnelSummary,
+                        thermalGuardTriggered = if (telemetry.state != Tunnel.State.UP) {
+                            false
+                        } else {
+                            prev.thermalGuardTriggered
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    private fun observeTurboAndHealth() {
+        viewModelScope.launch {
+            container.turboManager.shizukuState.collect { shizuku ->
+                _uiState.update { prev ->
+                    prev.copy(
+                        shizukuStatus = shizuku.status,
+                        shizukuMessage = shizuku.message,
+                    )
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            container.turboManager.turboState.collect { turbo ->
+                _uiState.update { prev ->
+                    prev.copy(
+                        shizukuGpuEnabled = turbo.gpuReliefActive,
+                        radioLockMode = turbo.radioMode,
+                        turboBusy = turbo.isBusy,
+                    )
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            container.turboManager.healthSnapshot.collect { health ->
+                val isWarning = health.batteryTempC >= THERMAL_GUARD_TRIGGER_C ||
+                    health.thermalSeverity == ThermalSeverity.HOT ||
+                    health.thermalSeverity == ThermalSeverity.THROTTLING
+
+                _uiState.update { prev ->
+                    prev.copy(
+                        deviceHealth = DeviceHealthUi(
+                            batteryTempC = health.batteryTempC,
+                            availableRamMb = health.availRamMb,
+                            totalRamMb = health.totalRamMb,
+                            usedRamMb = health.usedRamMb,
+                            ramUsedPercent = health.ramUsedPercent,
+                            thermalSeverity = health.thermalSeverity,
+                            isThermalWarning = isWarning,
+                        ),
+                    )
+                }
+
+                // Automatic THERMAL_GUARD protection: if batteryTempC >= 41.0f during active Boost
+                // with ShizukuStatus == READY, auto-apply 0.85x GPU downscale once and show badge.
+                val snapshot = _uiState.value
+                if (snapshot.powerMode == PowerMode.THERMAL_GUARD &&
+                    snapshot.tunnelState == TunnelDisplayState.CONNECTED &&
+                    snapshot.shizukuStatus == ShizukuStatus.READY &&
+                    health.batteryTempC >= THERMAL_GUARD_TRIGGER_C &&
+                    !thermalGuardAutoAppliedForBoost
+                ) {
+                    thermalGuardAutoAppliedForBoost = true
+                    triggerThermalGuardAutoRelief(snapshot.targetPackage)
+                }
+            }
+        }
+    }
+
+    private fun observeMatchIntelligence() {
+        viewModelScope.launch {
+            container.matchCoordinator.phase.collect { phase ->
+                _uiState.update { prev ->
+                    prev.copy(
+                        matchPhase = phase,
+                        isAnalyzingMatch = phase == MatchPhase.ANALYZING,
+                    )
+                }
+                applyDynamicWatchdogInterval(_uiState.value.powerMode, phase)
+            }
+        }
+
+        viewModelScope.launch {
+            container.matchCoordinator.liveMatchSeconds.collect { secs ->
+                _uiState.update { it.copy(liveMatchSeconds = secs) }
+            }
+        }
+
+        viewModelScope.launch {
+            container.database.matchSessionDao().observeAllSessions().collect { sessions ->
+                _uiState.update { prev ->
+                    val resolvedSelection = prev.selectedSessionId?.takeIf { selId ->
+                        sessions.any { it.id == selId }
+                    } ?: sessions.firstOrNull()?.id
+                    prev.copy(
+                        matchSessions = sessions,
+                        selectedSessionId = resolvedSelection,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun observeHudState() {
+        viewModelScope.launch {
+            FloatingHudService.isRunning.collect { running ->
+                _uiState.update { it.copy(floatingHudEnabled = running) }
+            }
+        }
+    }
+
+    private fun applyDynamicWatchdogInterval(mode: PowerMode, phase: MatchPhase) {
+        val intervalMs = when (mode) {
+            PowerMode.UNCHAINED -> 300L
+            PowerMode.SMART_COMBAT -> if (phase == MatchPhase.IN_MATCH) 300L else 1_500L
+            PowerMode.THERMAL_GUARD -> 1_000L
+        }
+        container.tunnelManager.setWatchdogIntervalMs(intervalMs)
+    }
+
+    private fun triggerThermalGuardAutoRelief(targetPackage: String) {
+        viewModelScope.launch {
+            val result = container.turboManager.gpuReliefController.applyGameDownscale(
+                targetGamePackage = targetPackage,
+                scale = "0.85",
+            )
+            _uiState.update { prev ->
+                prev.copy(
+                    thermalGuardTriggered = true,
+                    gpuDownscale = if (result.success) "0.85" else prev.gpuDownscale,
+                    statusMessage = "Thermal Guard (≥41°C): ${result.summary}",
+                )
+            }
+            if (result.success) {
+                container.settingsDataStore.edit { it[KEY_GPU_DOWNSCALE] = "0.85" }
+            }
+        }
+    }
+
+    fun prepareVpnIntent(context: Context): Intent? = container.tunnelManager.prepareVpnIntent(context)
+
+    fun setPowerMode(mode: PowerMode) {
+        viewModelScope.launch {
+            container.settingsDataStore.edit { it[KEY_POWER_MODE] = mode.name }
+            container.matchCoordinator.activePowerModeLabel = mode.name
+            applyDynamicWatchdogInterval(mode, _uiState.value.matchPhase)
+            if (mode != PowerMode.THERMAL_GUARD) {
+                thermalGuardAutoAppliedForBoost = false
+                _uiState.update { it.copy(thermalGuardTriggered = false) }
+            }
+            _uiState.update {
+                it.copy(
+                    powerMode = mode,
+                    statusMessage = "Power Mode -> ${mode.displayName} (${mode.subtitle})",
+                )
+            }
+        }
+    }
+
+    fun startBoost() {
+        val state = _uiState.value
+        if (state.tunnelState == TunnelDisplayState.CONNECTING ||
+            state.tunnelState == TunnelDisplayState.CONNECTED
+        ) {
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    tunnelState = TunnelDisplayState.CONNECTING,
+                    statusMessage = "Acquiring WARP credentials & fastest Anycast route...",
+                )
+            }
+            thermalGuardAutoAppliedForBoost = false
+
+            val profile = cachedProfile ?: container.warpAccountManager
+                .getOrRegisterProfile()
+                .getOrElse { err ->
+                    _uiState.update {
+                        it.copy(
+                            tunnelState = TunnelDisplayState.DISCONNECTED,
+                            statusMessage = "WARP registration failed: ${err.message}",
+                        )
+                    }
+                    return@launch
+                }.also { cachedProfile = it }
+
+            val routes = _uiState.value.topScannedRoutes.ifEmpty {
+                val dnsResults = container.endpointScanner.raceDnsServers()
+                fastestDns = dnsResults.firstOrNull { it.reachable }?.serverIp ?: "1.1.1.1"
+                val scanned = container.endpointScanner.scanTopEndpoints(appContext, topCount = 5)
+                _uiState.update { it.copy(topScannedRoutes = scanned) }
+                scanned
+            }
+
+            val current = _uiState.value
+            val options = BoostOptions(
+                targetPackages = listOf(current.targetPackage),
+                mtu = current.mtu,
+                unchainedMode = current.powerMode == PowerMode.UNCHAINED,
+                enableLowLatencyWifiLock = true,
+                enableCellularKeepalive = current.powerMode == PowerMode.UNCHAINED,
+            )
+
+            val result = container.tunnelManager.startBoost(
+                profile = profile,
+                rankedEndpoints = routes,
+                fastestDns = fastestDns,
+                options = options,
+            )
+
+            result.fold(
+                onSuccess = { telemetry ->
+                    applyDynamicWatchdogInterval(current.powerMode, _uiState.value.matchPhase)
+                    _uiState.update {
+                        it.copy(
+                            tunnelState = TunnelDisplayState.CONNECTED,
+                            statusMessage = "Tunnel active • ${telemetry.activeEndpoint}",
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(
+                            tunnelState = TunnelDisplayState.DISCONNECTED,
+                            statusMessage = "Boost failed: ${err.message}",
+                        )
+                    }
+                },
+            )
+        }
+    }
+
+    fun stopBoost() {
+        viewModelScope.launch {
+            container.tunnelManager.stopBoost()
+            thermalGuardAutoAppliedForBoost = false
+            _uiState.update {
+                it.copy(
+                    tunnelState = TunnelDisplayState.DISCONNECTED,
+                    thermalGuardTriggered = false,
+                    statusMessage = "Boost disengaged — tunnel closed.",
+                )
+            }
+        }
+    }
+
+    fun panicReroute() {
+        if (_uiState.value.tunnelState != TunnelDisplayState.CONNECTED) return
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    tunnelState = TunnelDisplayState.REROUTING,
+                    statusMessage = "Executing instant route swap...",
+                )
+            }
+            val result = container.tunnelManager.panicReroute()
+            _uiState.update { prev ->
+                prev.copy(
+                    tunnelState = if (container.tunnelManager.telemetry.value.state == Tunnel.State.UP) {
+                        TunnelDisplayState.CONNECTED
+                    } else {
+                        TunnelDisplayState.DISCONNECTED
+                    },
+                    statusMessage = result.fold(
+                        onSuccess = { ep -> "Hot-swapped to $ep" },
+                        onFailure = { err -> "Swap failed: ${err.message}" },
+                    ),
+                )
+            }
+        }
+    }
+
+    fun scanFastestRoutes() {
+        if (_uiState.value.isScanningRoutes) return
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isScanningRoutes = true,
+                    statusMessage = "Racing DNS & probing 25 WARP Anycast routes...",
+                )
+            }
+            try {
+                val dns = container.endpointScanner.raceDnsServers()
+                fastestDns = dns.firstOrNull { it.reachable }?.serverIp ?: "1.1.1.1"
+                val topRoutes = container.endpointScanner.scanTopEndpoints(appContext, topCount = 5)
+                val best = topRoutes.firstOrNull()
+                _uiState.update {
+                    it.copy(
+                        topScannedRoutes = topRoutes,
+                        isScanningRoutes = false,
+                        statusMessage = if (best != null) {
+                            "Top route: ${best.endpoint} (${best.avgRttMs.toInt()}ms • Trust ${best.trustScore})"
+                        } else {
+                            "No reachable WARP endpoints found."
+                        },
+                    )
+                }
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isScanningRoutes = false,
+                        statusMessage = "Route scan error: ${t.message}",
+                    )
+                }
+            }
+        }
+    }
+
+    fun selectRoute(endpoint: ScannedEndpoint) {
+        viewModelScope.launch {
+            // Reorder scanned routes so the selected one is first for next boost as well.
+            _uiState.update { prev ->
+                val reordered = listOf(endpoint) + prev.topScannedRoutes.filterNot { it.endpoint == endpoint.endpoint }
+                prev.copy(topScannedRoutes = reordered)
+            }
+
+            if (_uiState.value.tunnelState == TunnelDisplayState.CONNECTED) {
+                _uiState.update { it.copy(tunnelState = TunnelDisplayState.REROUTING) }
+                val res = container.tunnelManager.selectEndpoint(endpoint)
+                _uiState.update { prev ->
+                    prev.copy(
+                        tunnelState = TunnelDisplayState.CONNECTED,
+                        statusMessage = res.fold(
+                            onSuccess = { ep -> "Switched active route to $ep" },
+                            onFailure = { err -> "Route switch failed: ${err.message}" },
+                        ),
+                    )
+                }
+            } else {
+                _uiState.update {
+                    it.copy(statusMessage = "Pinned ${endpoint.endpoint} as primary route.")
+                }
+            }
+        }
+    }
+
+    fun toggleShizukuGpuRelief(enable: Boolean) {
+        viewModelScope.launch {
+            val targetPkg = _uiState.value.targetPackage
+            val currentlyActive = container.turboManager.gpuReliefController.isActive()
+            val result = if (enable && !currentlyActive) {
+                container.turboManager.toggleGpuRelief(targetPkg)
+            } else if (!enable && currentlyActive) {
+                container.turboManager.toggleGpuRelief(targetPkg)
+            } else {
+                null
+            }
+            val nowActive = container.turboManager.gpuReliefController.isActive()
+            container.settingsDataStore.edit { it[KEY_SHIZUKU_GPU_ENABLED] = nowActive }
+            _uiState.update { prev ->
+                prev.copy(
+                    shizukuGpuEnabled = nowActive,
+                    statusMessage = result?.summary ?: prev.statusMessage,
+                )
+            }
+        }
+    }
+
+    fun setGpuDownscale(scale: String) {
+        if (scale !in setOf("1.0", "0.85", "0.75")) return
+        viewModelScope.launch {
+            container.settingsDataStore.edit { it[KEY_GPU_DOWNSCALE] = scale }
+            _uiState.update { it.copy(gpuDownscale = scale) }
+            if (_uiState.value.shizukuStatus == ShizukuStatus.READY) {
+                val res = container.turboManager.gpuReliefController.applyGameDownscale(
+                    targetGamePackage = _uiState.value.targetPackage,
+                    scale = scale,
+                )
+                _uiState.update { it.copy(statusMessage = res.summary) }
+            }
+        }
+    }
+
+    fun requestShizukuPermission() {
+        viewModelScope.launch {
+            val msg = container.turboManager.connectShizuku()
+            _uiState.update { it.copy(statusMessage = msg) }
+        }
+    }
+
+    fun setRadioLockMode(mode: CellularRadioMode) {
+        viewModelScope.launch {
+            val res = container.turboManager.setCellularRadioMode(mode)
+            val currentMode = container.turboManager.cellularRadioController.currentMode()
+            container.settingsDataStore.edit { it[KEY_RADIO_LOCK_MODE] = currentMode.name }
+            _uiState.update {
+                it.copy(
+                    radioLockMode = currentMode,
+                    statusMessage = res.summary,
+                )
+            }
+        }
+    }
+
+    fun openRadioInfo(context: Context) {
+        val msg = container.turboManager.openRadioInfo(context)
+        _uiState.update { it.copy(statusMessage = msg) }
+    }
+
+    /**
+     * Returns true if overlay permission is missing and the caller should launch
+     * Settings.ACTION_MANAGE_OVERLAY_PERMISSION.
+     */
+    fun toggleFloatingHud(enable: Boolean): Boolean {
+        if (!enable) {
+            pendingHudAfterOverlayGrant = false
+            FloatingHudService.stop(appContext)
+            viewModelScope.launch {
+                container.settingsDataStore.edit { it[KEY_FLOATING_HUD_ENABLED] = false }
+            }
+            _uiState.update {
+                it.copy(
+                    floatingHudEnabled = false,
+                    statusMessage = "Floating Pit-Wall HUD hidden.",
+                )
+            }
+            return false
+        }
+
+        if (!Settings.canDrawOverlays(appContext)) {
+            pendingHudAfterOverlayGrant = true
+            _uiState.update {
+                it.copy(statusMessage = "Grant 'Display over other apps' permission to enable Pit-Wall HUD.")
+            }
+            return true
+        }
+
+        val started = FloatingHudService.start(appContext)
+        viewModelScope.launch {
+            container.settingsDataStore.edit { it[KEY_FLOATING_HUD_ENABLED] = started }
+        }
+        _uiState.update {
+            it.copy(
+                floatingHudEnabled = started,
+                statusMessage = if (started) "Floating Pit-Wall HUD active." else "Overlay permission required.",
+            )
+        }
+        return false
+    }
+
+    fun onOverlayPermissionReturned() {
+        val granted = Settings.canDrawOverlays(appContext)
+        if (granted && pendingHudAfterOverlayGrant) {
+            pendingHudAfterOverlayGrant = false
+            toggleFloatingHud(true)
+        } else if (!granted) {
+            pendingHudAfterOverlayGrant = false
+            _uiState.update {
+                it.copy(
+                    floatingHudEnabled = false,
+                    statusMessage = "Overlay permission not granted.",
+                )
+            }
+        }
+    }
+
+    fun setTargetGame(packageName: String, label: String) {
+        viewModelScope.launch {
+            container.settingsDataStore.edit { prefs ->
+                prefs[KEY_TARGET_PACKAGE] = packageName
+                prefs[KEY_TARGET_APP_LABEL] = label
+            }
+            _uiState.update {
+                it.copy(
+                    targetPackage = packageName,
+                    targetAppLabel = label,
+                    statusMessage = "Target game set to $label ($packageName)",
+                )
+            }
+        }
+    }
+
+    fun setMtu(mtu: Int) {
+        val clamped = mtu.coerceIn(MIN_MTU, MAX_MTU)
+        viewModelScope.launch {
+            container.settingsDataStore.edit { it[KEY_MTU] = clamped }
+            _uiState.update { it.copy(mtu = clamped) }
+        }
+    }
+
+    fun saveAndTestGroqAi(apiKey: String, model: String) {
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    groqApiKey = apiKey.trim(),
+                    groqModel = model,
+                    isTestingAi = true,
+                    aiTestResult = "Testing Groq API...",
+                )
+            }
+            val result = container.groqCoachClient.testConnection(apiKey, model)
+            _uiState.update {
+                it.copy(
+                    isTestingAi = false,
+                    aiTestResult = result.fold(
+                        onSuccess = { msg -> "PASS • $msg" },
+                        onFailure = { err -> "ERROR • ${err.message}" },
+                    ),
+                )
+            }
+        }
+    }
+
+    fun reregisterFreeWarp() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(warpStatusMessage = "Re-registering free Cloudflare WARP profile...") }
+            val result = container.warpAccountManager.getOrRegisterProfile(forceReregister = true)
+            result.fold(
+                onSuccess = { profile ->
+                    cachedProfile = profile
+                    _uiState.update {
+                        it.copy(
+                            warpStatusMessage = "WARP ready • Client IP ${profile.clientV4}",
+                            statusMessage = "Free WARP profile refreshed (${profile.clientV4}).",
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(warpStatusMessage = "WARP registration failed: ${err.message}")
+                    }
+                },
+            )
+        }
+    }
+
+    fun importManualWireGuardConf(rawConfig: String) {
+        viewModelScope.launch {
+            val result = container.warpAccountManager.importManualWireGuardConf(rawConfig)
+            result.fold(
+                onSuccess = { profile ->
+                    cachedProfile = profile
+                    _uiState.update {
+                        it.copy(
+                            warpStatusMessage = "Imported manual WireGuard profile (${profile.clientV4} -> ${profile.defaultEndpointHost}:${profile.defaultEndpointPort})",
+                            statusMessage = "Manual WireGuard .conf imported.",
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(warpStatusMessage = "Import failed: ${err.message}")
+                    }
+                },
+            )
+        }
+    }
+
+    fun analyzeNow() {
+        if (_uiState.value.isAnalyzingMatch) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isAnalyzingMatch = true) }
+            try {
+                val saved = container.matchCoordinator.simulateMatchSummary()
+                if (saved != null) {
+                    _uiState.update { it.copy(selectedSessionId = saved.id) }
+                }
+            } finally {
+                _uiState.update { it.copy(isAnalyzingMatch = false) }
+            }
+        }
+    }
+
+    fun selectMatchSession(sessionId: Long) {
+        _uiState.update { it.copy(selectedSessionId = sessionId) }
+    }
+
+    fun refreshSystemStatuses() {
+        container.shizukuBridge.refreshStatus()
+        _uiState.update {
+            it.copy(isBatteryUnrestricted = checkBatteryUnrestricted())
+        }
+    }
+
+    fun dismissBatteryBanner() {
+        _uiState.update { it.copy(isBatteryBannerDismissed = true) }
+    }
+
+    suspend fun loadLaunchableApps(): List<InstalledAppInfo> = withContext(Dispatchers.IO) {
+        runCatching {
+            val pm = appContext.packageManager
+            val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentActivities(launcherIntent, PackageManager.ResolveInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(launcherIntent, 0)
+            }
+            resolved
+                .mapNotNull { info ->
+                    val pkg = info.activityInfo?.packageName ?: return@mapNotNull null
+                    val label = info.loadLabel(pm)?.toString()?.trim().orEmpty().ifBlank { pkg }
+                    InstalledAppInfo(packageName = pkg, label = label)
+                }
+                .distinctBy { it.packageName }
+                .sortedWith(
+                    compareByDescending<InstalledAppInfo> {
+                        it.packageName == BoostOptions.DEFAULT_GAME_PACKAGE
+                    }.thenBy { it.label.lowercase() },
+                )
+        }.getOrDefault(
+            listOf(
+                InstalledAppInfo(
+                    packageName = BoostOptions.DEFAULT_GAME_PACKAGE,
+                    label = DEFAULT_GAME_LABEL,
+                ),
+            ),
+        )
+    }
+
+    private fun resolveAppLabel(packageName: String): String {
+        if (packageName == BoostOptions.DEFAULT_GAME_PACKAGE) return DEFAULT_GAME_LABEL
+        return runCatching {
+            val pm = appContext.packageManager
+            val appInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getApplicationInfo(packageName, PackageManager.ApplicationInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getApplicationInfo(packageName, 0)
+            }
+            pm.getApplicationLabel(appInfo).toString()
+        }.getOrDefault(packageName.substringAfterLast('.').replaceFirstChar { it.uppercase() })
+    }
+
+    private fun checkBatteryUnrestricted(): Boolean {
+        return runCatching {
+            val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            pm?.isIgnoringBatteryOptimizations(appContext.packageName) ?: true
+        }.getOrDefault(true)
+    }
+
+    companion object {
+        const val DEFAULT_GAME_LABEL = "COD Mobile"
+        const val MIN_MTU = 1280
+        const val MAX_MTU = 1420
+        private const val MAX_JITTER_HISTORY = 20
+        private const val THERMAL_GUARD_TRIGGER_C = 41.0f
+
+        val GROQ_MODELS = listOf(
+            "llama-3.3-70b-versatile",
+            "llama-3.1-8b-instant",
+            "openai/gpt-oss-20b",
+        )
+
+        private val KEY_POWER_MODE = stringPreferencesKey("power_mode")
+        private val KEY_TARGET_PACKAGE = stringPreferencesKey("target_package")
+        private val KEY_TARGET_APP_LABEL = stringPreferencesKey("target_app_label")
+        private val KEY_GPU_DOWNSCALE = stringPreferencesKey("gpu_downscale")
+        private val KEY_SHIZUKU_GPU_ENABLED = booleanPreferencesKey("shizuku_gpu_enabled")
+        private val KEY_RADIO_LOCK_MODE = stringPreferencesKey("radio_lock_mode")
+        private val KEY_FLOATING_HUD_ENABLED = booleanPreferencesKey("floating_hud_enabled")
+        private val KEY_MTU = intPreferencesKey("mtu")
+    }
+}

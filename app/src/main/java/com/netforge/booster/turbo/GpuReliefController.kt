@@ -151,6 +151,55 @@ class GpuReliefController(
         )
     }
 
+    suspend fun applyGameDownscale(
+        targetGamePackage: String,
+        scale: String,
+    ): TurboOperationResult {
+        if (!BackgroundLockdownController.isValidPackageName(targetGamePackage)) {
+            return TurboOperationResult(
+                success = false,
+                summary = "Invalid target game package: $targetGamePackage",
+            )
+        }
+        if (scale !in VALID_DOWNSCALES) {
+            return TurboOperationResult(
+                success = false,
+                summary = "Unsupported GPU downscale value: $scale",
+            )
+        }
+        if (shizuku.ensureBound() == null) {
+            return TurboOperationResult(
+                success = false,
+                summary = shizuku.state.value.message,
+            )
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            return TurboOperationResult(
+                success = false,
+                summary = "Game GPU downscale requires Android 12+ (API 31+).",
+            )
+        }
+        val scaleArg = if (scale == "1.0") "disable" else scale
+        val cmd = "cmd game set --downscale $scaleArg $targetGamePackage"
+        val res = shizuku.execute(cmd)
+        return if (res.success) {
+            TurboOperationResult(
+                success = true,
+                summary = if (scale == "1.0") {
+                    "GPU downscale reset to 1.0x (native) for $targetGamePackage"
+                } else {
+                    "GPU downscale ${scale}x applied to $targetGamePackage"
+                },
+                appliedSteps = listOf(cmd),
+            )
+        } else {
+            TurboOperationResult(
+                success = false,
+                summary = "GPU downscale ${scale}x rejected by device: ${res.error ?: "unsupported"}",
+            )
+        }
+    }
+
     companion object {
         private const val PREFS_NAME = "netforge_turbo_gpu"
         private const val KEY_ACTIVE = "gpu_relief_active"
@@ -158,6 +207,7 @@ class GpuReliefController(
         private const val KEY_ORIG_TRANSITION_SCALE = "orig_transition_scale"
         private const val KEY_ORIG_ANIMATOR_SCALE = "orig_animator_scale"
         private const val KEY_LAST_GAME_PKG = "last_game_pkg"
+        val VALID_DOWNSCALES = setOf("1.0", "0.85", "0.75")
 
         /**
          * Safely parses output of `settings get global <scale>` into a valid float string.

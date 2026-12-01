@@ -1,0 +1,783 @@
+package com.netforge.booster.ui.screens
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SettingsEthernet
+import androidx.compose.material.icons.rounded.SportsEsports
+import androidx.compose.material.icons.rounded.UploadFile
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.netforge.booster.turbo.ShizukuStatus
+import com.netforge.booster.ui.InstalledAppInfo
+import com.netforge.booster.ui.NetForgeUiState
+import com.netforge.booster.ui.NetForgeViewModel
+import com.netforge.booster.ui.theme.NeonAmber
+import com.netforge.booster.ui.theme.NeonCrimson
+import com.netforge.booster.ui.theme.NeonCyan
+import com.netforge.booster.ui.theme.NeonEmerald
+import com.netforge.booster.ui.theme.ObsidianBackground
+import com.netforge.booster.ui.theme.ObsidianCard
+import com.netforge.booster.ui.theme.ObsidianCardBorder
+import com.netforge.booster.ui.theme.ObsidianSurfaceElevated
+import com.netforge.booster.ui.theme.TextMuted
+import com.netforge.booster.ui.theme.TextPrimary
+import com.netforge.booster.ui.theme.TextSecondary
+import kotlin.math.roundToInt
+
+@Composable
+fun SettingsScreen(
+    uiState: NetForgeUiState,
+    contentPadding: PaddingValues,
+    onLoadApps: suspend () -> List<InstalledAppInfo>,
+    onSaveAndTestAi: (apiKey: String, model: String) -> Unit,
+    onSelectTargetGame: (packageName: String, label: String) -> Unit,
+    onRequestShizukuPermission: () -> Unit,
+    onSelectGpuDownscale: (String) -> Unit,
+    onSetMtu: (Int) -> Unit,
+    onReregisterWarp: () -> Unit,
+    onImportManualConf: (String) -> Unit,
+) {
+    var apiKeyDraft by remember(uiState.groqApiKey) { mutableStateOf(uiState.groqApiKey) }
+    var selectedModelDraft by remember(uiState.groqModel) { mutableStateOf(uiState.groqModel) }
+    var showApiKey by remember { mutableStateOf(false) }
+
+    var showGamePickerDialog by remember { mutableStateOf(false) }
+    var showManualConfDialog by remember { mutableStateOf(false) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(ObsidianBackground)
+            .padding(contentPadding)
+            .imePadding()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Column {
+            Text(
+                text = "Settings",
+                color = NeonCyan,
+                fontSize = 20.sp,
+                fontWeight = FontWeight.ExtraBold,
+            )
+            Text(
+                text = "SETUP, AI COACH & TUNNEL TUNING",
+                color = TextSecondary,
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace,
+                letterSpacing = 0.8.sp,
+            )
+        }
+
+        // 1. Groq AI Coach
+        SettingsGlassCard(
+            title = "GROQ AI COACH",
+            icon = {
+                Icon(
+                    imageVector = Icons.Rounded.AutoAwesome,
+                    contentDescription = "Groq AI",
+                    tint = NeonCyan,
+                    modifier = Modifier.size(16.dp),
+                )
+            },
+        ) {
+            OutlinedTextField(
+                value = apiKeyDraft,
+                onValueChange = { apiKeyDraft = it },
+                label = { Text("Groq API Key (gsk_...)", fontSize = 12.sp) },
+                placeholder = { Text("Leave blank for 100% Offline Coach", fontSize = 12.sp) },
+                singleLine = true,
+                visualTransformation = if (showApiKey) VisualTransformation.None else PasswordVisualTransformation(),
+                trailingIcon = {
+                    IconButton(onClick = { showApiKey = !showApiKey }) {
+                        Icon(
+                            imageVector = if (showApiKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                            contentDescription = if (showApiKey) "Hide API key" else "Show API key",
+                            tint = TextSecondary,
+                        )
+                    }
+                },
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = NeonCyan,
+                    unfocusedBorderColor = ObsidianCardBorder,
+                    focusedTextColor = TextPrimary,
+                    unfocusedTextColor = TextPrimary,
+                    focusedLabelColor = NeonCyan,
+                    unfocusedLabelColor = TextSecondary,
+                    cursorColor = NeonCyan,
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            Text(
+                text = "Model",
+                color = TextSecondary,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+            )
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                NetForgeViewModel.GROQ_MODELS.forEach { model ->
+                    val selected = selectedModelDraft == model
+                    FilterChip(
+                        selected = selected,
+                        onClick = { selectedModelDraft = model },
+                        label = {
+                            Text(
+                                text = model,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = NeonCyan.copy(alpha = 0.18f),
+                            selectedLabelColor = NeonCyan,
+                            containerColor = ObsidianSurfaceElevated,
+                            labelColor = TextSecondary,
+                        ),
+                        border = FilterChipDefaults.filterChipBorder(
+                            enabled = true,
+                            selected = selected,
+                            borderColor = ObsidianCardBorder,
+                            selectedBorderColor = NeonCyan,
+                        ),
+                    )
+                }
+            }
+
+            Button(
+                onClick = { onSaveAndTestAi(apiKeyDraft, selectedModelDraft) },
+                enabled = !uiState.isTestingAi,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = NeonCyan,
+                    contentColor = ObsidianBackground,
+                ),
+            ) {
+                if (uiState.isTestingAi) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(15.dp),
+                        color = ObsidianBackground,
+                        strokeWidth = 2.dp,
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Testing Groq API...",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                } else {
+                    Text(
+                        text = "Save & Test AI",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+            }
+
+            uiState.aiTestResult?.let { result ->
+                val isPass = result.startsWith("PASS")
+                Text(
+                    text = result,
+                    color = if (isPass) NeonEmerald else NeonAmber,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
+        }
+
+        // 2. Target Game Picker
+        SettingsGlassCard(
+            title = "TARGET GAME SPLIT-TUNNEL",
+            icon = {
+                Icon(
+                    imageVector = Icons.Rounded.SportsEsports,
+                    contentDescription = "Target Game",
+                    tint = NeonEmerald,
+                    modifier = Modifier.size(16.dp),
+                )
+            },
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = uiState.targetAppLabel,
+                        color = TextPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = uiState.targetPackage,
+                        color = TextSecondary,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                OutlinedButton(
+                    onClick = { showGamePickerDialog = true },
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, NeonCyan),
+                ) {
+                    Text(
+                        text = "Change",
+                        color = NeonCyan,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+            }
+        }
+
+        // 3. Shizuku Non-Root Turbo
+        SettingsGlassCard(
+            title = "SHIZUKU NON-ROOT TURBO",
+            icon = {
+                Icon(
+                    imageVector = Icons.Rounded.Memory,
+                    contentDescription = "Shizuku Turbo",
+                    tint = NeonCyan,
+                    modifier = Modifier.size(16.dp),
+                )
+            },
+        ) {
+            val statusColor = when (uiState.shizukuStatus) {
+                ShizukuStatus.READY -> NeonEmerald
+                ShizukuStatus.PERMISSION_REQUIRED, ShizukuStatus.BINDING -> NeonAmber
+                ShizukuStatus.NOT_RUNNING, ShizukuStatus.ERROR -> NeonCrimson
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = statusColor.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, statusColor.copy(alpha = 0.5f)),
+                ) {
+                    Text(
+                        text = "STATUS: ${uiState.shizukuStatus.name}",
+                        color = statusColor,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onRequestShizukuPermission,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, NeonCyan),
+                ) {
+                    Text(
+                        text = "Request Shizuku Permission",
+                        color = NeonCyan,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+            }
+
+            Text(
+                text = uiState.shizukuMessage,
+                color = TextSecondary,
+                fontSize = 11.sp,
+            )
+
+            Text(
+                text = "GPU Downscale Factor",
+                color = TextSecondary,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                listOf("1.0" to "1.0x Off", "0.85" to "0.85x", "0.75" to "0.75x").forEach { (value, label) ->
+                    val active = uiState.gpuDownscale == value
+                    Surface(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { onSelectGpuDownscale(value) },
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (active) NeonCyan.copy(alpha = 0.16f) else ObsidianSurfaceElevated,
+                        border = BorderStroke(1.dp, if (active) NeonCyan else ObsidianCardBorder),
+                    ) {
+                        Text(
+                            text = label,
+                            color = if (active) NeonCyan else TextSecondary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.padding(vertical = 8.dp, horizontal = 8.dp),
+                        )
+                    }
+                }
+            }
+
+            HorizontalDivider(color = ObsidianCardBorder, thickness = 1.dp)
+
+            Text(
+                text = "3-Step Wireless Debugging Setup:\n" +
+                    "1. Install & open Shizuku from Play Store.\n" +
+                    "2. Enable Developer Options -> Wireless Debugging -> Pair device with pairing code.\n" +
+                    "3. Tap 'Start' in Shizuku, then return here and tap 'Request Shizuku Permission'.",
+                color = TextMuted,
+                fontSize = 11.sp,
+                lineHeight = 16.sp,
+            )
+        }
+
+        // 4. Tunnel & WARP
+        SettingsGlassCard(
+            title = "TUNNEL & CLOUDFLARE WARP",
+            icon = {
+                Icon(
+                    imageVector = Icons.Rounded.SettingsEthernet,
+                    contentDescription = "Tunnel & WARP",
+                    tint = NeonCyan,
+                    modifier = Modifier.size(16.dp),
+                )
+            },
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "WireGuard MTU",
+                    color = TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = "${uiState.mtu} bytes",
+                    color = NeonCyan,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
+
+            Slider(
+                value = uiState.mtu.toFloat(),
+                onValueChange = { onSetMtu(it.roundToInt()) },
+                valueRange = NetForgeViewModel.MIN_MTU.toFloat()..NetForgeViewModel.MAX_MTU.toFloat(),
+                steps = 13,
+                colors = SliderDefaults.colors(
+                    thumbColor = NeonCyan,
+                    activeTrackColor = NeonCyan,
+                    inactiveTrackColor = ObsidianSurfaceElevated,
+                ),
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onReregisterWarp,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, NeonCyan),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = null,
+                        tint = NeonCyan,
+                        modifier = Modifier.size(15.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Re-register WARP",
+                        color = NeonCyan,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = { showManualConfDialog = true },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, ObsidianCardBorder),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.UploadFile,
+                        contentDescription = null,
+                        tint = TextPrimary,
+                        modifier = Modifier.size(15.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Import .conf",
+                        color = TextPrimary,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            uiState.warpStatusMessage?.let { msg ->
+                Text(
+                    text = msg,
+                    color = NeonEmerald,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(6.dp))
+    }
+
+    if (showGamePickerDialog) {
+        TargetGamePickerDialog(
+            currentPackage = uiState.targetPackage,
+            onLoadApps = onLoadApps,
+            onSelect = { app ->
+                onSelectTargetGame(app.packageName, app.label)
+                showGamePickerDialog = false
+            },
+            onDismiss = { showGamePickerDialog = false },
+        )
+    }
+
+    if (showManualConfDialog) {
+        ImportManualConfDialog(
+            onImport = { raw ->
+                onImportManualConf(raw)
+                showManualConfDialog = false
+            },
+            onDismiss = { showManualConfDialog = false },
+        )
+    }
+}
+
+@Composable
+private fun SettingsGlassCard(
+    title: String,
+    icon: @Composable () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = ObsidianCard,
+        border = BorderStroke(1.dp, ObsidianCardBorder),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                icon()
+                Text(
+                    text = title,
+                    color = NeonCyan,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    letterSpacing = 0.9.sp,
+                )
+            }
+            content()
+        }
+    }
+}
+
+@Composable
+private fun TargetGamePickerDialog(
+    currentPackage: String,
+    onLoadApps: suspend () -> List<InstalledAppInfo>,
+    onSelect: (InstalledAppInfo) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var query by remember { mutableStateOf("") }
+    var apps by remember { mutableStateOf<List<InstalledAppInfo>>(emptyList()) }
+    var loading by remember { mutableStateOf(true) }
+
+    LaunchedEffect(Unit) {
+        loading = true
+        apps = onLoadApps()
+        loading = false
+    }
+
+    val filtered = remember(apps, query) {
+        val q = query.trim().lowercase()
+        if (q.isEmpty()) apps
+        else apps.filter {
+            it.label.lowercase().contains(q) || it.packageName.lowercase().contains(q)
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = ObsidianCard,
+        titleContentColor = NeonCyan,
+        textContentColor = TextPrimary,
+        title = {
+            Text(
+                text = "Select Target Game",
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    placeholder = { Text("Search game or package...", fontSize = 12.sp) },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Search,
+                            contentDescription = "Search",
+                            tint = TextSecondary,
+                        )
+                    },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = NeonCyan,
+                        unfocusedBorderColor = ObsidianCardBorder,
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                if (loading) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 20.dp),
+                        horizontalArrangement = Arrangement.Center,
+                    ) {
+                        CircularProgressIndicator(
+                            color = NeonCyan,
+                            modifier = Modifier.size(24.dp),
+                        )
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(260.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        items(filtered, key = { it.packageName }) { app ->
+                            val selected = app.packageName == currentPackage
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { onSelect(app) },
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (selected) NeonCyan.copy(alpha = 0.14f) else ObsidianSurfaceElevated,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (selected) NeonCyan else Color.Transparent,
+                                ),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = app.label,
+                                            color = if (selected) NeonCyan else TextPrimary,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = app.packageName,
+                                            color = TextSecondary,
+                                            fontSize = 10.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    if (selected) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.CheckCircle,
+                                            contentDescription = "Selected",
+                                            tint = NeonEmerald,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Close", color = NeonCyan)
+            }
+        },
+    )
+}
+
+@Composable
+private fun ImportManualConfDialog(
+    onImport: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var confText by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = ObsidianCard,
+        titleContentColor = NeonCyan,
+        textContentColor = TextPrimary,
+        title = {
+            Text(
+                text = "Import Manual WireGuard .conf",
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+            )
+        },
+        text = {
+            OutlinedTextField(
+                value = confText,
+                onValueChange = { confText = it },
+                placeholder = {
+                    Text(
+                        "[Interface]\nPrivateKey = ...\nAddress = 172.16.0.2/32\n\n[Peer]\nPublicKey = ...\nEndpoint = 162.159.192.1:2408",
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                },
+                minLines = 7,
+                maxLines = 12,
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = NeonCyan,
+                    unfocusedBorderColor = ObsidianCardBorder,
+                    focusedTextColor = TextPrimary,
+                    unfocusedTextColor = TextPrimary,
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        },
+        confirmButton = {
+            Button(
+                onClick = { onImport(confText) },
+                enabled = confText.isNotBlank(),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = NeonCyan,
+                    contentColor = ObsidianBackground,
+                ),
+            ) {
+                Text("Import", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel", color = TextSecondary)
+            }
+        },
+    )
+}

@@ -7,25 +7,37 @@ import androidx.compose.ui.graphics.Color
 
 val ObsidianBackground = Color(0xFF07090D)
 val ObsidianSurface = Color(0xFF0E131B)
-val ObsidianSurfaceElevated = Color(0xFF141B26)
+val ObsidianCard = Color(0xFF121722)
+val ObsidianSurfaceElevated = Color(0xFF161D2B)
+val ObsidianCardBorder = Color(0xFF1F2937)
+val BorderSubtle = ObsidianCardBorder
+
 val NeonCyan = Color(0xFF00F0FF)
 val NeonCyanDim = Color(0xFF0099A8)
+val NeonEmerald = Color(0xFF00FF88)
+val NeonAmber = Color(0xFFFFB020)
+val NeonCrimson = Color(0xFFFF3B5C)
+
 val TextPrimary = Color(0xFFEAF6FF)
 val TextSecondary = Color(0xFF8A99B0)
-val BorderSubtle = Color(0xFF1E2A3A)
+val TextMuted = Color(0xFF5D6B82)
 
 private val NetForgeColorScheme = darkColorScheme(
     primary = NeonCyan,
     onPrimary = ObsidianBackground,
-    secondary = NeonCyanDim,
+    secondary = NeonEmerald,
     onSecondary = ObsidianBackground,
+    tertiary = NeonAmber,
+    onTertiary = ObsidianBackground,
+    error = NeonCrimson,
+    onError = Color.White,
     background = ObsidianBackground,
     onBackground = TextPrimary,
-    surface = ObsidianSurface,
+    surface = ObsidianCard,
     onSurface = TextPrimary,
     surfaceVariant = ObsidianSurfaceElevated,
     onSurfaceVariant = TextSecondary,
-    outline = BorderSubtle,
+    outline = ObsidianCardBorder,
 )
 
 @Composable

@@ -43,6 +43,7 @@ data class TunnelTelemetry(
     val activeEndpoint: String = "",
     val failoverCount: Int = 0,
     val splitTunnelSummary: String = "",
+    val trustScore: Int = EndpointScanner.DEFAULT_TRUST_SCORE,
 )
 
 data class BoostOptions(
@@ -86,6 +87,9 @@ class NetForgeTunnelManager private constructor(
     private var wifiLock: WifiManager.WifiLock? = null
 
     @Volatile
+    private var watchdogIntervalMs: Long = BoostOptions.DEFAULT_PROBE_INTERVAL_MS
+
+    @Volatile
     private var activeProfile: WarpProfile? = null
 
     @Volatile
@@ -99,6 +103,10 @@ class NetForgeTunnelManager private constructor(
 
     @Volatile
     private var standbyEndpoints: List<ScannedEndpoint> = emptyList()
+
+    fun setWatchdogIntervalMs(intervalMs: Long) {
+        watchdogIntervalMs = intervalMs.coerceIn(300L, 5_000L)
+    }
 
     fun prepareVpnIntent(context: Context): Intent? {
         return GoBackend.VpnService.prepare(context)
@@ -217,10 +225,61 @@ class NetForgeTunnelManager private constructor(
                     activeEndpoint = primary.endpoint,
                     failoverCount = 0,
                     splitTunnelSummary = splitSummary,
+                    trustScore = primary.trustScore,
                 )
 
-                startWatchdog(options.probeIntervalMs)
+                watchdogIntervalMs = options.probeIntervalMs
+                startWatchdog()
                 _telemetry.value
+            }
+        }
+    }
+
+    suspend fun selectEndpoint(endpoint: ScannedEndpoint): Result<String> = stateMutex.withLock {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val profile = activeProfile
+                    ?: throw IllegalStateException("No active WARP profile")
+                if (tunnel.state.value != Tunnel.State.UP) {
+                    activeEndpoint = endpoint
+                    return@runCatching endpoint.endpoint
+                }
+
+                val previous = activeEndpoint
+                val (nextConfig, splitSummary) = buildSplitTunnelConfig(
+                    profile = profile,
+                    endpointIp = endpoint.ip,
+                    endpointPort = endpoint.port,
+                    fastestDns = activeDns,
+                    targetPackages = activeOptions.targetPackages,
+                    mtu = activeOptions.mtu,
+                )
+
+                val newState = goBackend.setState(tunnel, Tunnel.State.UP, nextConfig)
+                tunnel.onStateChange(newState)
+
+                activeEndpoint = endpoint
+                if (previous != null && previous.endpoint != endpoint.endpoint) {
+                    standbyEndpoints = (listOf(previous) + standbyEndpoints)
+                        .distinctBy { it.endpoint }
+                        .filterNot { it.endpoint == endpoint.endpoint }
+                        .take(2)
+                }
+
+                NetForgeControlService.updateStatus(appContext, endpoint.endpoint)
+
+                _telemetry.update { prev ->
+                    prev.copy(
+                        state = newState,
+                        pingMs = endpoint.avgRttMs,
+                        jitterMs = endpoint.avgJitterMs,
+                        lossPercent = endpoint.lossPercent,
+                        activeEndpoint = endpoint.endpoint,
+                        splitTunnelSummary = splitSummary,
+                        trustScore = endpoint.trustScore,
+                    )
+                }
+                endpoint.endpoint
             }
         }
     }
@@ -276,6 +335,7 @@ class NetForgeTunnelManager private constructor(
                         activeEndpoint = nextBest.endpoint,
                         failoverCount = prev.failoverCount + 1,
                         splitTunnelSummary = splitSummary,
+                        trustScore = nextBest.trustScore,
                     )
                 }
                 nextBest.endpoint
@@ -313,7 +373,7 @@ class NetForgeTunnelManager private constructor(
         }
     }
 
-    private fun startWatchdog(intervalMs: Long) {
+    private fun startWatchdog() {
         watchdogJob?.cancel()
         watchdogJob = scope.launch {
             var consecutiveBadProbes = 0
@@ -365,6 +425,7 @@ class NetForgeTunnelManager private constructor(
                                 rxBytes = rx,
                                 txBytes = tx,
                                 activeEndpoint = current.endpoint,
+                                trustScore = current.trustScore,
                             )
                         }
 
@@ -391,7 +452,7 @@ class NetForgeTunnelManager private constructor(
                         }
                     }
                 }
-                delay(intervalMs)
+                delay(watchdogIntervalMs)
             }
         }
     }

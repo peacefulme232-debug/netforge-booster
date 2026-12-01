@@ -13,6 +13,7 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.netforge.booster.MainActivity
+import com.netforge.booster.NetForgeApp
 import com.netforge.booster.R
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -27,7 +28,8 @@ class NetForgeControlService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        tunnelManager = NetForgeTunnelManager.getInstance(applicationContext)
+        tunnelManager = (application as? NetForgeApp)?.container?.tunnelManager
+            ?: NetForgeTunnelManager.getInstance(applicationContext)
         ensureNotificationChannel()
     }
 

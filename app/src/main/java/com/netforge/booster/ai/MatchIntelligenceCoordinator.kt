@@ -38,6 +38,9 @@ class MatchIntelligenceCoordinator private constructor(context: Context) {
     private val exceptionHandler = CoroutineExceptionHandler { _, _ -> }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
 
+    @Volatile
+    var activePowerModeLabel: String = "SMART_COMBAT"
+
     val detector = MatchHeartbeatDetector(
         tunnelManager = tunnelManager,
         onMatchStarted = {
@@ -65,7 +68,9 @@ class MatchIntelligenceCoordinator private constructor(context: Context) {
             val h = turboManager.healthSnapshot.value
             val opts = tunnelManager.currentActiveOptions()
             val targetPkg = opts.targetPackages.firstOrNull() ?: BoostOptions.DEFAULT_GAME_PACKAGE
-            val powerMode = if (opts.unchainedMode) "UNCHAINED" else "STANDARD"
+            val powerMode = activePowerModeLabel.ifBlank {
+                if (opts.unchainedMode) "UNCHAINED" else "SMART_COMBAT"
+            }
 
             // If triggered manually while idle (no live match recorded), seed a realistic
             // snapshot from current live telemetry/thermal readings so the user can test immediately.

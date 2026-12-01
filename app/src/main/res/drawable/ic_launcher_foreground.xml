@@ -4,7 +4,38 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+
+    <!-- Outer Neon Cyan Reactor Ring (strictly inside 66dp safe zone: r=28 around 54,54) -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,26 A28,28 0 1,0 54,82 A28,28 0 1,0 54,26 Z"
+        android:strokeWidth="2.8"
+        android:strokeColor="#00F0FF" />
+
+    <!-- Segmented Emerald Inner Reactor Arcs -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M34,42 A23,23 0 0,1 66,34"
+        android:strokeWidth="2.2"
+        android:strokeLineCap="round"
+        android:strokeColor="#00FF88" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M74,66 A23,23 0 0,1 42,74"
+        android:strokeWidth="2.2"
+        android:strokeLineCap="round"
+        android:strokeColor="#00FF88" />
+
+    <!-- Dark Core Disc -->
+    <path
+        android:fillColor="#E60D131D"
+        android:pathData="M54,34 A20,20 0 1,0 54,74 A20,20 0 1,0 54,34 Z" />
+
+    <!-- Crisp Neon Cyan & Emerald Reactor Lightning Bolt -->
     <path
         android:fillColor="#00F0FF"
-        android:pathData="M58,26 L36,58 L52,58 L48,82 L72,50 L56,50 Z" />
+        android:pathData="M57.5,35 L42,56.5 L53,56.5 L49.5,73 L66,51.5 L55,51.5 Z" />
+    <path
+        android:fillColor="#00FF88"
+        android:pathData="M57.5,35 L55,51.5 L66,51.5 L55.5,64.5 L58.5,53.5 L50.5,53.5 Z" />
 </vector>
