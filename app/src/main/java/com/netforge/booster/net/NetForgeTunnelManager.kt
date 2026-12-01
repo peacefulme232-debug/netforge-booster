@@ -1,0 +1,473 @@
+package com.netforge.booster.net
+
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.wifi.WifiManager
+import android.os.Build
+import com.netforge.booster.data.NetForgeDatabase
+import com.netforge.booster.data.RouteScoreDao
+import com.wireguard.android.backend.GoBackend
+import com.wireguard.android.backend.Tunnel
+import com.wireguard.config.Config
+import com.wireguard.config.Interface
+import com.wireguard.config.Peer
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+
+data class TunnelTelemetry(
+    val state: Tunnel.State = Tunnel.State.DOWN,
+    val pingMs: Double = 0.0,
+    val jitterMs: Double = 0.0,
+    val lossPercent: Double = 0.0,
+    val rxBytes: Long = 0L,
+    val txBytes: Long = 0L,
+    val activeEndpoint: String = "",
+    val failoverCount: Int = 0,
+    val splitTunnelSummary: String = "",
+)
+
+data class BoostOptions(
+    val targetPackages: List<String> = listOf(DEFAULT_GAME_PACKAGE),
+    val mtu: Int = DEFAULT_MTU,
+    val unchainedMode: Boolean = false,
+    val enableLowLatencyWifiLock: Boolean = true,
+    val enableCellularKeepalive: Boolean = false,
+) {
+    val probeIntervalMs: Long
+        get() = if (unchainedMode) UNCHAINED_PROBE_INTERVAL_MS else DEFAULT_PROBE_INTERVAL_MS
+
+    companion object {
+        const val DEFAULT_GAME_PACKAGE = "com.activision.callofduty.shooter"
+        const val DEFAULT_MTU = 1280
+        const val DEFAULT_PROBE_INTERVAL_MS = 1000L
+        const val UNCHAINED_PROBE_INTERVAL_MS = 300L
+    }
+}
+
+class NetForgeTunnelManager private constructor(
+    context: Context,
+) {
+    private val appContext = context.applicationContext
+    private val database = NetForgeDatabase.getInstance(appContext)
+    val routeScoreDao: RouteScoreDao = database.routeScoreDao()
+    val warpAccountManager = WarpAccountManager(appContext)
+    val endpointScanner = EndpointScanner(routeScoreDao)
+
+    val tunnel = NetForgeTunnel()
+    private val goBackend = GoBackend(appContext)
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val stateMutex = Mutex()
+
+    private val _telemetry = MutableStateFlow(TunnelTelemetry())
+    val telemetry: StateFlow<TunnelTelemetry> = _telemetry.asStateFlow()
+
+    private var watchdogJob: Job? = null
+    private var cellularPulseJob: Job? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+
+    @Volatile
+    private var activeProfile: WarpProfile? = null
+
+    @Volatile
+    private var activeDns: String = DEFAULT_DNS
+
+    @Volatile
+    private var activeOptions: BoostOptions = BoostOptions()
+
+    @Volatile
+    private var activeEndpoint: ScannedEndpoint? = null
+
+    @Volatile
+    private var standbyEndpoints: List<ScannedEndpoint> = emptyList()
+
+    fun prepareVpnIntent(context: Context): Intent? {
+        return GoBackend.VpnService.prepare(context)
+    }
+
+    fun buildSplitTunnelConfig(
+        profile: WarpProfile,
+        endpointIp: String,
+        endpointPort: Int,
+        fastestDns: String,
+        targetPackages: List<String> = listOf(BoostOptions.DEFAULT_GAME_PACKAGE),
+        mtu: Int = BoostOptions.DEFAULT_MTU,
+    ): Pair<Config, String> {
+        val addresses = buildString {
+            append(profile.clientV4)
+            append("/32")
+            if (profile.clientV6.isNotBlank()) {
+                append(", ")
+                append(profile.clientV6)
+                append("/128")
+            }
+        }
+
+        val interfaceBuilder = Interface.Builder()
+            .parsePrivateKey(profile.privateKey)
+            .parseAddresses(addresses)
+            .parseDnsServers(fastestDns.ifBlank { DEFAULT_DNS })
+            .setMtu(mtu)
+
+        val installedTargets = targetPackages.filter { isPackageInstalled(it) }
+        val splitSummary = if (installedTargets.isNotEmpty()) {
+            installedTargets.forEach { pkg -> interfaceBuilder.includeApplication(pkg) }
+            "Split-Include: ${installedTargets.joinToString(", ")}"
+        } else {
+            interfaceBuilder.excludeApplication(appContext.packageName)
+            "Fallback Exclude: ${appContext.packageName}"
+        }
+
+        val peer = Peer.Builder()
+            .parsePublicKey(profile.peerPublicKey)
+            .parseEndpoint("$endpointIp:$endpointPort")
+            .parseAllowedIPs("0.0.0.0/0, ::/0")
+            .setPersistentKeepalive(PERSISTENT_KEEPALIVE_SECONDS)
+            .build()
+
+        val config = Config.Builder()
+            .setInterface(interfaceBuilder.build())
+            .addPeer(peer)
+            .build()
+
+        return config to splitSummary
+    }
+
+    suspend fun startBoost(
+        profile: WarpProfile,
+        rankedEndpoints: List<ScannedEndpoint>,
+        fastestDns: String,
+        options: BoostOptions = BoostOptions(),
+    ): Result<TunnelTelemetry> = stateMutex.withLock {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val primary = rankedEndpoints.firstOrNull() ?: ScannedEndpoint(
+                    ip = profile.defaultEndpointHost,
+                    port = profile.defaultEndpointPort,
+                    avgRttMs = 0.0,
+                    avgJitterMs = 0.0,
+                    lossPercent = 0.0,
+                    trustScore = EndpointScanner.DEFAULT_TRUST_SCORE,
+                    score = 0.0,
+                    method = ProbeMethod.ICMP,
+                )
+                val standbys = rankedEndpoints.drop(1).take(2)
+
+                activeProfile = profile
+                activeDns = fastestDns.ifBlank { DEFAULT_DNS }
+                activeOptions = options
+                activeEndpoint = primary
+                standbyEndpoints = standbys
+
+                val (wgConfig, splitSummary) = buildSplitTunnelConfig(
+                    profile = profile,
+                    endpointIp = primary.ip,
+                    endpointPort = primary.port,
+                    fastestDns = activeDns,
+                    targetPackages = options.targetPackages,
+                    mtu = options.mtu,
+                )
+
+                NetForgeControlService.start(appContext, primary.endpoint)
+
+                val newState = goBackend.setState(tunnel, Tunnel.State.UP, wgConfig)
+                tunnel.onStateChange(newState)
+
+                if (options.enableLowLatencyWifiLock) {
+                    acquireWifiLock()
+                }
+                if (options.enableCellularKeepalive) {
+                    startCellularKeepalivePulse()
+                }
+
+                _telemetry.value = TunnelTelemetry(
+                    state = newState,
+                    pingMs = primary.avgRttMs,
+                    jitterMs = primary.avgJitterMs,
+                    lossPercent = primary.lossPercent,
+                    rxBytes = 0L,
+                    txBytes = 0L,
+                    activeEndpoint = primary.endpoint,
+                    failoverCount = 0,
+                    splitTunnelSummary = splitSummary,
+                )
+
+                startWatchdog(options.probeIntervalMs)
+                _telemetry.value
+            }
+        }
+    }
+
+    suspend fun panicReroute(): Result<String> = stateMutex.withLock {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val profile = activeProfile
+                    ?: throw IllegalStateException("No active WARP profile for reroute")
+                val current = activeEndpoint
+                    ?: throw IllegalStateException("No active endpoint to reroute from")
+
+                val candidates = standbyEndpoints.ifEmpty {
+                    endpointScanner.scanTopEndpoints(appContext, topCount = 5)
+                        .filterNot { it.endpoint == current.endpoint }
+                }
+                val nextBest = candidates.firstOrNull()
+                    ?: throw IllegalStateException("No standby route available for failover")
+
+                val networkKey = EndpointScanner.resolveNetworkKey(appContext)
+                val hourBucket = EndpointScanner.currentHourBucket()
+                routeScoreDao.adjustTrustScore(
+                    endpoint = current.endpoint,
+                    networkKey = networkKey,
+                    hourBucket = hourBucket,
+                    delta = FAILOVER_TRUST_PENALTY,
+                )
+
+                val (nextConfig, splitSummary) = buildSplitTunnelConfig(
+                    profile = profile,
+                    endpointIp = nextBest.ip,
+                    endpointPort = nextBest.port,
+                    fastestDns = activeDns,
+                    targetPackages = activeOptions.targetPackages,
+                    mtu = activeOptions.mtu,
+                )
+
+                val newState = goBackend.setState(tunnel, Tunnel.State.UP, nextConfig)
+                tunnel.onStateChange(newState)
+
+                val rotatedStandbys = (candidates.drop(1) + current).distinctBy { it.endpoint }.take(2)
+                activeEndpoint = nextBest
+                standbyEndpoints = rotatedStandbys
+
+                NetForgeControlService.updateStatus(appContext, nextBest.endpoint)
+
+                _telemetry.update { prev ->
+                    prev.copy(
+                        state = newState,
+                        pingMs = nextBest.avgRttMs,
+                        jitterMs = nextBest.avgJitterMs,
+                        lossPercent = nextBest.lossPercent,
+                        activeEndpoint = nextBest.endpoint,
+                        failoverCount = prev.failoverCount + 1,
+                        splitTunnelSummary = splitSummary,
+                    )
+                }
+                nextBest.endpoint
+            }
+        }
+    }
+
+    suspend fun stopBoost() = stateMutex.withLock {
+        withContext(Dispatchers.IO) {
+            watchdogJob?.cancel()
+            watchdogJob = null
+
+            cellularPulseJob?.cancel()
+            cellularPulseJob = null
+
+            releaseWifiLock()
+
+            runCatching {
+                val state = goBackend.setState(tunnel, Tunnel.State.DOWN, null)
+                tunnel.onStateChange(state)
+            }.onFailure {
+                tunnel.onStateChange(Tunnel.State.DOWN)
+            }
+
+            NetForgeControlService.stop(appContext)
+
+            _telemetry.update { prev ->
+                prev.copy(
+                    state = Tunnel.State.DOWN,
+                    pingMs = 0.0,
+                    jitterMs = 0.0,
+                    lossPercent = 0.0,
+                )
+            }
+        }
+    }
+
+    private fun startWatchdog(intervalMs: Long) {
+        watchdogJob?.cancel()
+        watchdogJob = scope.launch {
+            var consecutiveBadProbes = 0
+
+            while (isActive && tunnel.state.value == Tunnel.State.UP) {
+                val current = activeEndpoint
+                if (current != null) {
+                    val standbys = standbyEndpoints.take(2)
+                    val probeTargets = listOf(current) + standbys
+
+                    val results = coroutineScope {
+                        probeTargets.map { target ->
+                            async(Dispatchers.IO) {
+                                target to endpointScanner.probeHost(target.ip)
+                            }
+                        }.awaitAll()
+                    }
+
+                    val activeProbe = results.firstOrNull()?.second
+                    val standbyUpdated = results.drop(1).map { (ep, probe) ->
+                        ep.copy(
+                            avgRttMs = probe.avgRttMs,
+                            avgJitterMs = probe.avgJitterMs,
+                            lossPercent = probe.lossPercent,
+                            score = EndpointScanner.computeEndpointScore(
+                                avgRttMs = probe.avgRttMs,
+                                avgJitterMs = probe.avgJitterMs,
+                                lossPercent = probe.lossPercent,
+                                historicalTrustScore = ep.trustScore,
+                            ),
+                            method = probe.method,
+                        )
+                    }.sortedBy { it.score }
+
+                    if (standbyUpdated.isNotEmpty()) {
+                        standbyEndpoints = standbyUpdated
+                    }
+
+                    val stats = runCatching { goBackend.getStatistics(tunnel) }.getOrNull()
+                    val rx = stats?.totalRx() ?: _telemetry.value.rxBytes
+                    val tx = stats?.totalTx() ?: _telemetry.value.txBytes
+
+                    if (activeProbe != null) {
+                        _telemetry.update { prev ->
+                            prev.copy(
+                                pingMs = activeProbe.avgRttMs,
+                                jitterMs = activeProbe.avgJitterMs,
+                                lossPercent = activeProbe.lossPercent,
+                                rxBytes = rx,
+                                txBytes = tx,
+                                activeEndpoint = current.endpoint,
+                            )
+                        }
+
+                        val degraded = activeProbe.lossPercent >= DEGRADED_LOSS_PERCENT ||
+                            activeProbe.avgJitterMs >= DEGRADED_JITTER_MS ||
+                            activeProbe.avgRttMs >= DEGRADED_RTT_MS
+
+                        if (degraded) {
+                            consecutiveBadProbes++
+                            if (consecutiveBadProbes >= CONSECUTIVE_FAILOVER_THRESHOLD) {
+                                consecutiveBadProbes = 0
+                                panicReroute()
+                            }
+                        } else {
+                            consecutiveBadProbes = 0
+                            val networkKey = EndpointScanner.resolveNetworkKey(appContext)
+                            val hourBucket = EndpointScanner.currentHourBucket()
+                            routeScoreDao.adjustTrustScore(
+                                endpoint = current.endpoint,
+                                networkKey = networkKey,
+                                hourBucket = hourBucket,
+                                delta = HEALTHY_TRUST_REWARD,
+                            )
+                        }
+                    }
+                }
+                delay(intervalMs)
+            }
+        }
+    }
+
+    private fun acquireWifiLock() {
+        releaseWifiLock()
+        runCatching {
+            val wifiManager = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                ?: return
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wifiManager.createWifiLock(mode, "NetForge:LowLatencyWifiLock").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
+    }
+
+    private fun releaseWifiLock() {
+        runCatching {
+            wifiLock?.let { lock ->
+                if (lock.isHeld) {
+                    lock.release()
+                }
+            }
+        }
+        wifiLock = null
+    }
+
+    private fun startCellularKeepalivePulse() {
+        cellularPulseJob?.cancel()
+        cellularPulseJob = scope.launch {
+            val pulsePayload = byteArrayOf(0x00)
+            while (isActive && tunnel.state.value == Tunnel.State.UP) {
+                runCatching {
+                    DatagramSocket().use { socket ->
+                        val target = InetAddress.getByName(activeDns)
+                        socket.send(DatagramPacket(pulsePayload, pulsePayload.size, target, 53))
+                    }
+                }
+                delay(CELLULAR_KEEPALIVE_INTERVAL_MS)
+            }
+        }
+    }
+
+    private fun isPackageInstalled(packageName: String): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                appContext.packageManager.getPackageInfo(
+                    packageName,
+                    PackageManager.PackageInfoFlags.of(0),
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                appContext.packageManager.getPackageInfo(packageName, 0)
+            }
+            true
+        } catch (_: PackageManager.NameNotFoundException) {
+            false
+        }
+    }
+
+    companion object {
+        private const val DEFAULT_DNS = "1.1.1.1"
+        private const val PERSISTENT_KEEPALIVE_SECONDS = 25
+        private const val CONSECUTIVE_FAILOVER_THRESHOLD = 3
+        private const val DEGRADED_LOSS_PERCENT = 25.0
+        private const val DEGRADED_JITTER_MS = 35.0
+        private const val DEGRADED_RTT_MS = 250.0
+        private const val FAILOVER_TRUST_PENALTY = -15
+        private const val HEALTHY_TRUST_REWARD = 1
+        private const val CELLULAR_KEEPALIVE_INTERVAL_MS = 12_000L
+
+        @Volatile
+        private var instance: NetForgeTunnelManager? = null
+
+        fun getInstance(context: Context): NetForgeTunnelManager {
+            return instance ?: synchronized(this) {
+                instance ?: NetForgeTunnelManager(context.applicationContext).also { instance = it }
+            }
+        }
+    }
+}
