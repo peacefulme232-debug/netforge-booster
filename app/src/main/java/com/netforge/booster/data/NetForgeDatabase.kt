@@ -6,13 +6,14 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 
 @Database(
-    entities = [RouteScoreEntity::class],
-    version = 1,
+    entities = [RouteScoreEntity::class, MatchSessionEntity::class],
+    version = 2,
     exportSchema = false,
 )
 abstract class NetForgeDatabase : RoomDatabase() {
 
     abstract fun routeScoreDao(): RouteScoreDao
+    abstract fun matchSessionDao(): MatchSessionDao
 
     companion object {
         private const val DB_NAME = "netforge_route_memory.db"
@@ -26,7 +27,10 @@ abstract class NetForgeDatabase : RoomDatabase() {
                     context.applicationContext,
                     NetForgeDatabase::class.java,
                     DB_NAME,
-                ).build().also { instance = it }
+                )
+                    .fallbackToDestructiveMigration()
+                    .build()
+                    .also { instance = it }
             }
         }
     }

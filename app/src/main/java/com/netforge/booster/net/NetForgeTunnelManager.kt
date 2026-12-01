@@ -104,6 +104,14 @@ class NetForgeTunnelManager private constructor(
         return GoBackend.VpnService.prepare(context)
     }
 
+    fun readTunnelTotalBytes(): Long? = runCatching {
+        if (tunnel.state.value != Tunnel.State.UP) return null
+        val stats = goBackend.getStatistics(tunnel)
+        stats.totalRx() + stats.totalTx()
+    }.getOrNull()
+
+    fun currentActiveOptions(): BoostOptions = activeOptions
+
     fun buildSplitTunnelConfig(
         profile: WarpProfile,
         endpointIp: String,

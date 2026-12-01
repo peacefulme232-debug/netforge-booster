@@ -60,6 +60,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.netforge.booster.ai.MatchIntelligenceCoordinator
+import com.netforge.booster.ai.MatchPhase
 import com.netforge.booster.net.BoostOptions
 import com.netforge.booster.net.NetForgeTunnelManager
 import com.netforge.booster.net.ScannedEndpoint
@@ -104,14 +106,20 @@ fun CoreReadyScreen() {
     val coroutineScope = rememberCoroutineScope()
     val tunnelManager = remember(context) { NetForgeTunnelManager.getInstance(context) }
     val turboManager = remember(context) { TurboEngineManager.getInstance(context) }
+    val matchCoordinator = remember(context) { MatchIntelligenceCoordinator.getInstance(context) }
 
     val telemetry by tunnelManager.telemetry.collectAsState()
     val shizukuState by turboManager.shizukuState.collectAsState()
     val health by turboManager.healthSnapshot.collectAsState()
     val turboState by turboManager.turboState.collectAsState()
+    val matchPhase by matchCoordinator.phase.collectAsState()
+    val liveMatchSeconds by matchCoordinator.liveMatchSeconds.collectAsState()
+    val latestSession by matchCoordinator.latestSession.collectAsState()
+    val aiStatusMessage by matchCoordinator.statusMessage.collectAsState()
 
-    DisposableEffect(turboManager) {
+    DisposableEffect(turboManager, matchCoordinator) {
         turboManager.start()
+        matchCoordinator.start()
         onDispose {
             turboManager.stopMonitoring()
         }
@@ -440,6 +448,67 @@ fun CoreReadyScreen() {
                         coroutineScope.launch { turboManager.restoreAll() }
                     },
                 )
+
+                Spacer(modifier = Modifier.height(16.dp))
+                HorizontalDivider(color = BorderSubtle, thickness = 1.dp)
+                Spacer(modifier = Modifier.height(14.dp))
+
+                // Phase 4: Match Heartbeat + Black-Box + AI Coach verification hook
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "AI COACH // PHASE: ${matchPhase.name}" +
+                            if (matchPhase == MatchPhase.IN_MATCH) " (${liveMatchSeconds}s)" else "",
+                        color = NeonCyan,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                    Text(
+                        text = aiStatusMessage,
+                        color = TextSecondary,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            coroutineScope.launch {
+                                matchCoordinator.simulateMatchSummary()
+                            }
+                        },
+                        enabled = matchPhase != MatchPhase.ANALYZING,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, NeonCyan),
+                    ) {
+                        Text(
+                            text = if (matchPhase == MatchPhase.ANALYZING) "Analyzing..." else "Simulate Match Summary",
+                            color = NeonCyan,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
+                    latestSession?.aiReport?.takeIf { it.isNotBlank() }?.let { report ->
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp),
+                            color = ObsidianBackground,
+                            border = BorderStroke(1.dp, BorderSubtle),
+                        ) {
+                            Text(
+                                text = report,
+                                color = TextPrimary,
+                                fontSize = 10.sp,
+                                lineHeight = 15.sp,
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier.padding(10.dp),
+                            )
+                        }
+                    }
+                }
 
                 Spacer(modifier = Modifier.height(16.dp))
                 HorizontalDivider(color = BorderSubtle, thickness = 1.dp)
