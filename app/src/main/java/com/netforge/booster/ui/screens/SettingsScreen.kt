@@ -1,5 +1,9 @@
 package com.netforge.booster.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -23,8 +27,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.BatteryChargingFull
+import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.DisplaySettings
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SettingsEthernet
@@ -47,6 +59,8 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -59,10 +73,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -92,13 +108,21 @@ fun SettingsScreen(
     onSelectTargetGame: (packageName: String, label: String) -> Unit,
     onRequestShizukuPermission: () -> Unit,
     onSelectGpuDownscale: (String) -> Unit,
+    onToggleAngleDriver: (Boolean) -> Unit,
+    onToggleDisplayClarityLock: (Boolean) -> Unit,
+    onWarmupGameShaders: () -> Unit,
+    onRequestBatteryUnrestrict: () -> Unit,
+    onOpenAppInfo: () -> Unit,
+    onClearCrashLog: () -> Unit,
     onSetMtu: (Int) -> Unit,
     onReregisterWarp: () -> Unit,
     onImportManualConf: (String) -> Unit,
 ) {
+    val context = LocalContext.current
     var apiKeyDraft by remember(uiState.groqApiKey) { mutableStateOf(uiState.groqApiKey) }
     var selectedModelDraft by remember(uiState.groqModel) { mutableStateOf(uiState.groqModel) }
     var showApiKey by remember { mutableStateOf(false) }
+    var crashLogExpanded by remember { mutableStateOf(false) }
 
     var showGamePickerDialog by remember { mutableStateOf(false) }
     var showManualConfDialog by remember { mutableStateOf(false) }
@@ -361,8 +385,33 @@ fun SettingsScreen(
                 fontSize = 11.sp,
             )
 
+            HorizontalDivider(color = ObsidianCardBorder, thickness = 1.dp)
+
             Text(
-                text = "GPU Downscale Factor",
+                text = "3-Step Wireless Debugging Setup:\n" +
+                    "1. Install & open Shizuku from Play Store.\n" +
+                    "2. Enable Developer Options -> Wireless Debugging -> Pair device with pairing code.\n" +
+                    "3. Tap 'Start' in Shizuku, then return here and tap 'Request Shizuku Permission'.",
+                color = TextMuted,
+                fontSize = 11.sp,
+                lineHeight = 16.sp,
+            )
+        }
+
+        // 3b. Graphics & Frame-Pacing Engine Card
+        SettingsGlassCard(
+            title = "GRAPHICS & FRAME-PACING",
+            icon = {
+                Icon(
+                    imageVector = Icons.Rounded.DisplaySettings,
+                    contentDescription = "Graphics & Frame-Pacing",
+                    tint = NeonCyan,
+                    modifier = Modifier.size(16.dp),
+                )
+            },
+        ) {
+            Text(
+                text = "Render Scale",
                 color = TextSecondary,
                 fontSize = 11.sp,
                 fontFamily = FontFamily.Monospace,
@@ -372,7 +421,11 @@ fun SettingsScreen(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                listOf("1.0" to "1.0x Off", "0.85" to "0.85x", "0.75" to "0.75x").forEach { (value, label) ->
+                listOf(
+                    "0.75" to "0.75x (Max FPS)",
+                    "0.85" to "0.85x (Balanced)",
+                    "1.0" to "1.0x (Native)",
+                ).forEach { (value, label) ->
                     val active = uiState.gpuDownscale == value
                     Surface(
                         modifier = Modifier
@@ -386,10 +439,12 @@ fun SettingsScreen(
                         Text(
                             text = label,
                             color = if (active) NeonCyan else TextSecondary,
-                            fontSize = 11.sp,
+                            fontSize = 10.sp,
                             fontWeight = FontWeight.Bold,
                             fontFamily = FontFamily.Monospace,
-                            modifier = Modifier.padding(vertical = 8.dp, horizontal = 8.dp),
+                            textAlign = TextAlign.Center,
+                            maxLines = 2,
+                            modifier = Modifier.padding(vertical = 8.dp, horizontal = 6.dp),
                         )
                     }
                 }
@@ -397,15 +452,113 @@ fun SettingsScreen(
 
             HorizontalDivider(color = ObsidianCardBorder, thickness = 1.dp)
 
-            Text(
-                text = "3-Step Wireless Debugging Setup:\n" +
-                    "1. Install & open Shizuku from Play Store.\n" +
-                    "2. Enable Developer Options -> Wireless Debugging -> Pair device with pairing code.\n" +
-                    "3. Tap 'Start' in Shizuku, then return here and tap 'Request Shizuku Permission'.",
-                color = TextMuted,
-                fontSize = 11.sp,
-                lineHeight = 16.sp,
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                    Text(
+                        text = "ANGLE-on-Vulkan Driver",
+                        color = TextPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "Experimental — routes OpenGL over Vulkan; auto-reverts on stop",
+                        color = TextSecondary,
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                    )
+                }
+                Switch(
+                    checked = uiState.angleDriverEnabled,
+                    onCheckedChange = onToggleAngleDriver,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = ObsidianBackground,
+                        checkedTrackColor = NeonCyan,
+                        uncheckedThumbColor = TextSecondary,
+                        uncheckedTrackColor = ObsidianSurfaceElevated,
+                    ),
+                )
+            }
+
+            HorizontalDivider(color = ObsidianCardBorder, thickness = 1.dp)
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                    Text(
+                        text = "Max-Hz & Zero-Anim Clarity Lock",
+                        color = TextPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "Lock ${uiState.detectedMaxHz}Hz + 0x animations while boosting",
+                        color = TextSecondary,
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                    )
+                }
+                Switch(
+                    checked = uiState.displayClarityLockEnabled,
+                    onCheckedChange = onToggleDisplayClarityLock,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = ObsidianBackground,
+                        checkedTrackColor = NeonEmerald,
+                        uncheckedThumbColor = TextSecondary,
+                        uncheckedTrackColor = ObsidianSurfaceElevated,
+                    ),
+                )
+            }
+
+            HorizontalDivider(color = ObsidianCardBorder, thickness = 1.dp)
+
+            OutlinedButton(
+                onClick = onWarmupGameShaders,
+                enabled = !uiState.isWarmingShaders,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, NeonCyan),
+            ) {
+                if (uiState.isWarmingShaders) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(15.dp),
+                        color = NeonCyan,
+                        strokeWidth = 2.dp,
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Warming Game Shaders...",
+                        color = NeonCyan,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                } else {
+                    Text(
+                        text = "Warm Up Game Shaders",
+                        color = NeonCyan,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+            }
+
+            uiState.shaderWarmupStatus?.let { status ->
+                val isSuccess = status.startsWith("Shaders warmed")
+                Text(
+                    text = status,
+                    color = if (isSuccess) NeonEmerald else NeonAmber,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
         }
 
         // 4. Tunnel & WARP
@@ -509,6 +662,215 @@ fun SettingsScreen(
                     fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace,
                 )
+            }
+        }
+
+        // 5. Reliability & Diagnostics Card
+        SettingsGlassCard(
+            title = "RELIABILITY & DIAGNOSTICS",
+            icon = {
+                Icon(
+                    imageVector = Icons.Rounded.BugReport,
+                    contentDescription = "Reliability & Diagnostics",
+                    tint = NeonCyan,
+                    modifier = Modifier.size(16.dp),
+                )
+            },
+        ) {
+            val batteryColor = if (uiState.isBatteryUnrestricted) NeonEmerald else NeonAmber
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.BatteryChargingFull,
+                        contentDescription = "Battery Exemption",
+                        tint = batteryColor,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = "Battery Exemption",
+                        color = TextPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = batteryColor.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, batteryColor.copy(alpha = 0.5f)),
+                ) {
+                    Text(
+                        text = if (uiState.isBatteryUnrestricted) "UNRESTRICTED" else "RESTRICTED",
+                        color = batteryColor,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onRequestBatteryUnrestrict,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, NeonAmber),
+                ) {
+                    Text(
+                        text = "Unrestrict Battery",
+                        color = NeonAmber,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onOpenAppInfo,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, ObsidianCardBorder),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.OpenInNew,
+                        contentDescription = null,
+                        tint = TextPrimary,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(
+                        text = "App Info (HiOS)",
+                        color = TextPrimary,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            HorizontalDivider(color = ObsidianCardBorder, thickness = 1.dp)
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable { crashLogExpanded = !crashLogExpanded }
+                    .padding(vertical = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Last Crash Log",
+                        color = TextPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = if (uiState.lastCrashLog != null) {
+                            "Crash trace captured — tap to inspect"
+                        } else {
+                            "No crashes recorded"
+                        },
+                        color = if (uiState.lastCrashLog != null) NeonAmber else TextSecondary,
+                        fontSize = 11.sp,
+                    )
+                }
+                Icon(
+                    imageVector = if (crashLogExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                    contentDescription = if (crashLogExpanded) "Collapse" else "Expand",
+                    tint = TextSecondary,
+                )
+            }
+
+            if (crashLogExpanded) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp),
+                    color = ObsidianSurfaceElevated,
+                    border = BorderStroke(1.dp, ObsidianCardBorder),
+                ) {
+                    Text(
+                        text = uiState.lastCrashLog ?: "No crashes recorded",
+                        color = if (uiState.lastCrashLog != null) TextPrimary else TextMuted,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        lineHeight = 14.sp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(10.dp),
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            val textToCopy = uiState.lastCrashLog ?: return@OutlinedButton
+                            runCatching {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("NetForge Crash Log", textToCopy))
+                                Toast.makeText(context, "Crash log copied to clipboard.", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        enabled = uiState.lastCrashLog != null,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, NeonCyan),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ContentCopy,
+                            contentDescription = "Copy",
+                            tint = NeonCyan,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Copy",
+                            color = NeonCyan,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = onClearCrashLog,
+                        enabled = uiState.lastCrashLog != null,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, NeonCrimson),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = "Clear",
+                            tint = NeonCrimson,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Clear",
+                            color = NeonCrimson,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
+                }
             }
         }
 

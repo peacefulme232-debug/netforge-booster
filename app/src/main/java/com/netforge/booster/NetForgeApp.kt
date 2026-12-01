@@ -10,11 +10,21 @@ import com.netforge.booster.ai.GroqCoachClient
 import com.netforge.booster.ai.MatchHeartbeatDetector
 import com.netforge.booster.ai.MatchIntelligenceCoordinator
 import com.netforge.booster.data.NetForgeDatabase
+import com.netforge.booster.hud.FloatingHudService
 import com.netforge.booster.net.EndpointScanner
 import com.netforge.booster.net.NetForgeTunnelManager
 import com.netforge.booster.net.WarpAccountManager
+import com.netforge.booster.turbo.DeviceTurboController
 import com.netforge.booster.turbo.ShizukuBridge
 import com.netforge.booster.turbo.TurboEngineManager
+import com.netforge.booster.util.NetForgeCrashHandler
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 private val Context.netForgeSettingsDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "netforge_settings",
@@ -27,6 +37,10 @@ private val Context.netForgeSettingsDataStore: DataStore<Preferences> by prefere
  */
 class AppContainer(context: Context) {
     private val appContext = context.applicationContext
+
+    private val exceptionHandler = CoroutineExceptionHandler { _, _ -> }
+    val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
+    private val cleanupMutex = Mutex()
 
     val database: NetForgeDatabase by lazy {
         NetForgeDatabase.getInstance(appContext)
@@ -53,6 +67,9 @@ class AppContainer(context: Context) {
     val shizukuBridge: ShizukuBridge
         get() = turboManager.shizukuBridge
 
+    val deviceTurboController: DeviceTurboController
+        get() = turboManager.deviceTurboController
+
     val matchCoordinator: MatchIntelligenceCoordinator by lazy {
         MatchIntelligenceCoordinator.getInstance(appContext)
     }
@@ -65,6 +82,32 @@ class AppContainer(context: Context) {
 
     val groqCoachClient: GroqCoachClient
         get() = matchCoordinator.groqCoachClient
+
+    /**
+     * Full idempotent Boost teardown executed inside runCatching in deterministic order:
+     * 1. Stop FloatingHudService
+     * 2. Finalize any active BlackBoxRecorder session
+     * 3. Stop MatchHeartbeatDetector
+     * 4. Release WifiLock
+     * 5. Restore all Shizuku graphics/driver/display/standby tweaks (deleting shizuku_tweak_backup.json)
+     * 6. Cleanly bring down GoBackend
+     */
+    suspend fun performFullBoostCleanup(stopControlService: Boolean = true) {
+        cleanupMutex.withLock {
+            runCatching { FloatingHudService.stop(appContext) }
+            runCatching { matchCoordinator.finalizeIfRecording() }
+            runCatching { matchHeartbeatDetector.stopMonitoring() }
+            runCatching { tunnelManager.releaseWifiLock() }
+            runCatching { turboManager.restoreAll() }
+            runCatching { tunnelManager.stopBoost(stopControlService = stopControlService) }
+        }
+    }
+
+    fun launchFullBoostCleanup(stopControlService: Boolean = true) {
+        appScope.launch {
+            performFullBoostCleanup(stopControlService = stopControlService)
+        }
+    }
 }
 
 class NetForgeApp : Application() {
@@ -74,6 +117,7 @@ class NetForgeApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        NetForgeCrashHandler.install(applicationContext)
         container = AppContainer(applicationContext)
     }
 }

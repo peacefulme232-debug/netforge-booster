@@ -45,9 +45,16 @@ class MatchIntelligenceCoordinator private constructor(context: Context) {
         tunnelManager = tunnelManager,
         onMatchStarted = {
             val t = tunnelManager.telemetry.value
+            val opts = tunnelManager.currentActiveOptions()
+            val targetPkg = opts.targetPackages.firstOrNull() ?: BoostOptions.DEFAULT_GAME_PACKAGE
+            val powerMode = activePowerModeLabel.ifBlank {
+                if (opts.unchainedMode) "UNCHAINED" else "SMART_COMBAT"
+            }
             blackBoxRecorder.startRecording(
                 initialEndpoint = t.activeEndpoint,
                 initialFailoverCount = t.failoverCount,
+                targetPackage = targetPkg,
+                powerMode = powerMode,
             )
             _statusMessage.value = "Live match detected — recording Black-Box telemetry..."
         },
@@ -131,7 +138,14 @@ class MatchIntelligenceCoordinator private constructor(context: Context) {
         started = true
         scope.launch {
             runCatching {
-                _latestSession.value = database.matchSessionDao().getLatestSession()
+                val boostActive = tunnelManager.telemetry.value.state == Tunnel.State.UP
+                val recovered = blackBoxRecorder.recoverOrphanedMatchIfAny(isBoostActive = boostActive)
+                if (recovered != null) {
+                    _latestSession.value = recovered
+                    _statusMessage.value = "Recovered interrupted match (#${recovered.id}) • ${recovered.durationSec}s"
+                } else {
+                    _latestSession.value = database.matchSessionDao().getLatestSession()
+                }
             }
         }
         scope.launch {
@@ -143,6 +157,30 @@ class MatchIntelligenceCoordinator private constructor(context: Context) {
                 }
             }
         }
+    }
+
+    suspend fun finalizeIfRecording(): MatchSessionEntity? {
+        if (!blackBoxRecorder.isRecording()) return null
+        return runCatching {
+            val t = tunnelManager.telemetry.value
+            val h = turboManager.healthSnapshot.value
+            val opts = tunnelManager.currentActiveOptions()
+            val targetPkg = opts.targetPackages.firstOrNull() ?: BoostOptions.DEFAULT_GAME_PACKAGE
+            val powerMode = activePowerModeLabel.ifBlank {
+                if (opts.unchainedMode) "UNCHAINED" else "SMART_COMBAT"
+            }
+            val saved = blackBoxRecorder.finalizeMatch(
+                targetPackage = targetPkg,
+                powerMode = powerMode,
+                fallbackEndpoint = t.activeEndpoint.ifBlank { "162.159.192.1:2408" },
+                fallbackPingMs = if (t.pingMs > 0.0) t.pingMs else 28.0,
+                fallbackJitterMs = if (t.jitterMs > 0.0) t.jitterMs else 4.0,
+                fallbackTempC = if (h.batteryTempC > 15f) h.batteryTempC else 36.5f,
+                fallbackFailovers = t.failoverCount,
+            )
+            _latestSession.value = saved
+            saved
+        }.getOrNull()
     }
 
     suspend fun simulateMatchSummary(): MatchSessionEntity? {

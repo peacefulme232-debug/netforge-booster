@@ -5,12 +5,18 @@ import com.netforge.booster.data.MatchSessionDao
 import com.netforge.booster.data.MatchSessionEntity
 import com.netforge.booster.data.RouteScoreDao
 import com.netforge.booster.data.RouteScoreEntity
+import com.netforge.booster.net.BoostOptions
 import com.netforge.booster.net.EndpointScanner
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.io.File
 import kotlin.math.roundToInt
 
 @Serializable
@@ -22,11 +28,23 @@ data class TimelinePoint(
     val swapped: Boolean,
 )
 
+@Serializable
+data class ActiveMatchDraft(
+    val startedAt: Long,
+    val lastUpdatedAt: Long,
+    val durationSec: Int,
+    val targetPackage: String,
+    val powerMode: String,
+    val activeEndpoint: String,
+    val failoverCount: Int,
+    val points: List<TimelinePoint>,
+)
+
 /**
- * In-memory Black-Box Telemetry Recorder for active matches.
- * Records 1-second snapshots, caps/downsamples to max 360 points,
- * updates RouteScoreDao trust, persists MatchSessionEntity BEFORE calling Groq AI,
- * and then updates aiReport in Room.
+ * In-memory Black-Box Telemetry Recorder for active matches with 15-second atomic checkpointing.
+ * Records 1-second snapshots, caps/downsamples to max 360 points, checkpoints ActiveMatchDraft
+ * atomically every 15 seconds for crash/kill recovery, updates RouteScoreDao trust,
+ * persists MatchSessionEntity BEFORE calling Groq AI, and then updates aiReport in Room.
  */
 class BlackBoxRecorder(
     context: Context,
@@ -35,27 +53,41 @@ class BlackBoxRecorder(
     private val groqCoachClient: GroqCoachClient,
 ) {
     private val appContext = context.applicationContext
-    private val json = Json { encodeDefaults = true }
+    private val exceptionHandler = CoroutineExceptionHandler { _, _ -> }
+    private val checkpointScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
     private val lock = Any()
 
     private val recordedPoints = mutableListOf<TimelinePoint>()
     private var matchStartedAtMs: Long = 0L
     private var lastEndpoint: String = ""
+    private var currentTargetPackage: String = BoostOptions.DEFAULT_GAME_PACKAGE
+    private var currentPowerMode: String = "SMART_COMBAT"
     private var baselineFailoverCount: Int = 0
     private var latestFailoverCount: Int = 0
+    private var lastCheckpointSec: Int = 0
     private var recording: Boolean = false
+
+    private val draftFile: File
+        get() = File(appContext.filesDir, ACTIVE_MATCH_DRAFT_FILE)
+
+    fun isRecording(): Boolean = synchronized(lock) { recording }
 
     fun startRecording(
         initialEndpoint: String,
         initialFailoverCount: Int,
         nowMs: Long = System.currentTimeMillis(),
+        targetPackage: String = BoostOptions.DEFAULT_GAME_PACKAGE,
+        powerMode: String = "SMART_COMBAT",
     ) {
         synchronized(lock) {
             recordedPoints.clear()
             matchStartedAtMs = nowMs
             lastEndpoint = initialEndpoint
+            currentTargetPackage = targetPackage.ifBlank { BoostOptions.DEFAULT_GAME_PACKAGE }
+            currentPowerMode = powerMode.ifBlank { "SMART_COMBAT" }
             baselineFailoverCount = initialFailoverCount
             latestFailoverCount = initialFailoverCount
+            lastCheckpointSec = 0
             recording = true
         }
     }
@@ -68,6 +100,7 @@ class BlackBoxRecorder(
         endpoint: String,
         currentFailoverCount: Int,
     ) {
+        var draftToPersist: ActiveMatchDraft? = null
         synchronized(lock) {
             if (!recording) return
             val swapped = (lastEndpoint.isNotBlank() && endpoint.isNotBlank() && endpoint != lastEndpoint) ||
@@ -85,6 +118,32 @@ class BlackBoxRecorder(
                     swapped = swapped,
                 ),
             )
+
+            // Checkpoint atomically every 15 seconds during IN_MATCH.
+            if (sec >= CHECKPOINT_INTERVAL_SEC && (sec - lastCheckpointSec) >= CHECKPOINT_INTERVAL_SEC) {
+                lastCheckpointSec = sec
+                val nowMs = System.currentTimeMillis()
+                val duration = maxOf(
+                    ((nowMs - matchStartedAtMs) / 1000L).toInt(),
+                    sec,
+                ).coerceAtLeast(1)
+                draftToPersist = ActiveMatchDraft(
+                    startedAt = if (matchStartedAtMs > 0L) matchStartedAtMs else (nowMs - duration * 1000L),
+                    lastUpdatedAt = nowMs,
+                    durationSec = duration,
+                    targetPackage = currentTargetPackage,
+                    powerMode = currentPowerMode,
+                    activeEndpoint = lastEndpoint.ifBlank { "162.159.192.1:2408" },
+                    failoverCount = (latestFailoverCount - baselineFailoverCount).coerceAtLeast(0),
+                    points = downsampleTimeline(recordedPoints.toList(), MAX_TIMELINE_POINTS),
+                )
+            }
+        }
+
+        draftToPersist?.let { draft ->
+            checkpointScope.launch {
+                writeDraftAtomically(draftFile, draft)
+            }
         }
     }
 
@@ -125,7 +184,11 @@ class BlackBoxRecorder(
             }
             recordedPoints.clear()
             matchStartedAtMs = 0L
+            lastCheckpointSec = 0
         }
+
+        // Delete active match draft cleanly on normal match completion.
+        deleteDraftFile(draftFile)
 
         val cappedTimeline = downsampleTimeline(snapshotPoints, MAX_TIMELINE_POINTS)
         val durationSec = maxOf(
@@ -149,7 +212,7 @@ class BlackBoxRecorder(
         )
 
         // 2. Build & immediately persist MatchSessionEntity BEFORE calling Groq AI so stats are never lost.
-        val timelineJson = runCatching { json.encodeToString(cappedTimeline) }.getOrDefault("[]")
+        val timelineJson = runCatching { draftJson.encodeToString(cappedTimeline) }.getOrDefault("[]")
         val initialEntity = MatchSessionEntity(
             startedAt = startedAt,
             endedAt = endedAtMs,
@@ -190,6 +253,51 @@ class BlackBoxRecorder(
 
         savedEntity.copy(aiReport = finalReport)
     }
+
+    /**
+     * On app startup (when Boost is not active), recovers an orphaned ActiveMatchDraft
+     * with durationSec >= 15 into MatchSessionDao, runs the Offline/Groq analyzer prefixed
+     * with "[Recovered Session]", and deletes the draft file.
+     */
+    suspend fun recoverOrphanedMatchIfAny(isBoostActive: Boolean): MatchSessionEntity? =
+        withContext(Dispatchers.IO) {
+            if (isBoostActive || isRecording()) return@withContext null
+            if (!draftFile.exists()) return@withContext null
+
+            val raw = runCatching { draftFile.readText(Charsets.UTF_8) }.getOrNull()
+            val draft = raw?.let { deserializeDraft(it) }
+            if (draft == null || draft.durationSec < MIN_RECOVERABLE_DURATION_SEC) {
+                deleteDraftFile(draftFile)
+                return@withContext null
+            }
+
+            val baseEntity = buildRecoveredSessionEntity(draft)
+            val offlineReport = "$RECOVERED_PREFIX\n${GroqCoachClient.buildOfflineRookieReport(baseEntity)}"
+            val entityToSave = baseEntity.copy(aiReport = offlineReport)
+
+            val insertedId = runCatching {
+                val id = matchSessionDao.insert(entityToSave)
+                matchSessionDao.pruneOldSessions(MAX_STORED_SESSIONS)
+                id
+            }.getOrDefault(0L)
+
+            // Delete draft immediately after persisting to Room so it can never duplicate.
+            deleteDraftFile(draftFile)
+
+            val savedEntity = entityToSave.copy(id = insertedId)
+            val analyzedReport = runCatching {
+                val rawReport = groqCoachClient.analyzeMatch(savedEntity)
+                if (rawReport.startsWith(RECOVERED_PREFIX)) rawReport else "$RECOVERED_PREFIX\n$rawReport"
+            }.getOrDefault(offlineReport)
+
+            if (insertedId > 0L && analyzedReport != savedEntity.aiReport) {
+                runCatching {
+                    matchSessionDao.updateAiReport(insertedId, analyzedReport)
+                }
+            }
+
+            savedEntity.copy(aiReport = analyzedReport)
+        }
 
     private suspend fun updateRouteTrust(
         endpoint: String,
@@ -233,6 +341,77 @@ class BlackBoxRecorder(
     companion object {
         const val MAX_TIMELINE_POINTS = 360
         const val MAX_STORED_SESSIONS = 50
+        const val CHECKPOINT_INTERVAL_SEC = 15
+        const val MIN_RECOVERABLE_DURATION_SEC = 15
+        const val ACTIVE_MATCH_DRAFT_FILE = "active_match_draft.json"
+        const val RECOVERED_PREFIX = "[Recovered Session]"
+
+        internal val draftJson = Json {
+            ignoreUnknownKeys = true
+            encodeDefaults = true
+        }
+
+        fun serializeDraft(draft: ActiveMatchDraft): String = draftJson.encodeToString(draft)
+
+        fun deserializeDraft(raw: String): ActiveMatchDraft? = runCatching {
+            draftJson.decodeFromString<ActiveMatchDraft>(raw)
+        }.getOrNull()
+
+        fun buildRecoveredSessionEntity(draft: ActiveMatchDraft): MatchSessionEntity {
+            val capped = downsampleTimeline(draft.points, MAX_TIMELINE_POINTS)
+            val avgPing = capped.map { it.pingMs }.average().takeIf { !it.isNaN() } ?: 0.0
+            val maxPing = capped.maxOfOrNull { it.pingMs } ?: 0.0
+            val avgJitter = capped.map { it.jitterMs }.average().takeIf { !it.isNaN() } ?: 0.0
+            val startTemp = capped.firstOrNull()?.tempC ?: 0f
+            val peakTemp = capped.maxOfOrNull { it.tempC } ?: 0f
+            val timelineJson = runCatching { draftJson.encodeToString(capped) }.getOrDefault("[]")
+            val resolvedEndedAt = if (draft.lastUpdatedAt > draft.startedAt) {
+                draft.lastUpdatedAt
+            } else {
+                draft.startedAt + (draft.durationSec * 1000L)
+            }
+
+            return MatchSessionEntity(
+                startedAt = draft.startedAt,
+                endedAt = resolvedEndedAt,
+                durationSec = draft.durationSec.coerceAtLeast(1),
+                targetPackage = draft.targetPackage.ifBlank { BoostOptions.DEFAULT_GAME_PACKAGE },
+                powerMode = draft.powerMode.ifBlank { "SMART_COMBAT" },
+                activeEndpoint = draft.activeEndpoint.ifBlank { "162.159.192.1:2408" },
+                avgPingMs = roundOneDecimal(avgPing),
+                maxPingMs = roundOneDecimal(maxPing),
+                avgJitterMs = roundOneDecimal(avgJitter),
+                failoverCount = draft.failoverCount.coerceAtLeast(0),
+                startTempC = roundOneDecimalFloat(startTemp),
+                peakTempC = roundOneDecimalFloat(peakTemp),
+                timelineJson = timelineJson,
+                aiReport = "",
+            )
+        }
+
+        internal fun writeDraftAtomically(target: File, draft: ActiveMatchDraft) {
+            runCatching {
+                val parent = target.parentFile
+                if (parent != null && !parent.exists()) {
+                    parent.mkdirs()
+                }
+                val tmp = File(target.parentFile, "${target.name}.tmp")
+                val payload = serializeDraft(draft)
+                tmp.writeText(payload, Charsets.UTF_8)
+                if (!tmp.renameTo(target)) {
+                    target.writeText(payload, Charsets.UTF_8)
+                    tmp.delete()
+                }
+            }
+        }
+
+        internal fun deleteDraftFile(target: File) {
+            runCatching {
+                if (target.exists()) target.delete()
+                val tmp = File(target.parentFile, "${target.name}.tmp")
+                if (tmp.exists()) tmp.delete()
+            }
+        }
 
         /**
          * Evenly downsamples a timeline to at most [maxPoints] entries while preserving

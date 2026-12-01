@@ -324,6 +324,9 @@ class ShizukuBridge private constructor() {
         return service
     }
 
+    suspend fun runShellCommand(command: String, timeoutSec: Int = 8): ShellResult =
+        execute(command, timeoutSec)
+
     suspend fun execute(command: String, timeoutSec: Int = 8): ShellResult =
         withContext(Dispatchers.IO) {
             val service = ensureBound()

@@ -22,8 +22,10 @@ import com.netforge.booster.net.BoostOptions
 import com.netforge.booster.net.ScannedEndpoint
 import com.netforge.booster.net.WarpProfile
 import com.netforge.booster.turbo.CellularRadioMode
+import com.netforge.booster.turbo.DeviceTurboController
 import com.netforge.booster.turbo.ShizukuStatus
 import com.netforge.booster.turbo.ThermalSeverity
+import com.netforge.booster.util.NetForgeCrashHandler
 import com.wireguard.android.backend.Tunnel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -85,6 +87,16 @@ data class NetForgeUiState(
     val thermalGuardTriggered: Boolean = false,
     val turboBusy: Boolean = false,
 
+    // Phase 6 Graphics & Frame-Pacing Engine
+    val angleDriverEnabled: Boolean = false,
+    val angleDriverActive: Boolean = false,
+    val displayClarityLockEnabled: Boolean = false,
+    val displayClarityLockActive: Boolean = false,
+    val detectedMaxHz: Int = 60,
+    val isWarmingShaders: Boolean = false,
+    val shaderWarmupStatus: String? = null,
+    val lastCrashLog: String? = null,
+
     // Persisted Settings
     val powerMode: PowerMode = PowerMode.SMART_COMBAT,
     val targetPackage: String = BoostOptions.DEFAULT_GAME_PACKAGE,
@@ -116,6 +128,8 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
     private val _uiState = MutableStateFlow(
         NetForgeUiState(
             isBatteryUnrestricted = checkBatteryUnrestricted(),
+            detectedMaxHz = DeviceTurboController.detectMaxRefreshRateHz(appContext),
+            lastCrashLog = NetForgeCrashHandler.readLastCrashLog(appContext),
         ),
     )
     val uiState: StateFlow<NetForgeUiState> = _uiState.asStateFlow()
@@ -124,6 +138,7 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
     private var fastestDns: String = "1.1.1.1"
     private var thermalGuardAutoAppliedForBoost = false
     private var pendingHudAfterOverlayGrant = false
+    private var hudPreferenceEnabled = false
 
     init {
         container.turboManager.start()
@@ -134,6 +149,7 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
         observeTurboAndHealth()
         observeMatchIntelligence()
         observeHudState()
+        checkOrphanedShizukuBackupOnStartup()
     }
 
     private fun observeSettings() {
@@ -146,13 +162,16 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
                     ?: BoostOptions.DEFAULT_GAME_PACKAGE
                 val targetLabel = prefs[KEY_TARGET_APP_LABEL]?.takeIf { it.isNotBlank() }
                     ?: resolveAppLabel(targetPkg)
-                val gpuDownscale = prefs[KEY_GPU_DOWNSCALE]?.takeIf { it in setOf("1.0", "0.85", "0.75") }
+                val gpuDownscale = prefs[KEY_GPU_DOWNSCALE]?.takeIf { it in DeviceTurboController.ALLOWED_RENDER_SCALES }
                     ?: "1.0"
                 val shizukuGpuEnabled = prefs[KEY_SHIZUKU_GPU_ENABLED] ?: false
+                val angleDriverEnabled = prefs[KEY_ANGLE_DRIVER_ENABLED] ?: false
+                val displayClarityLockEnabled = prefs[KEY_DISPLAY_CLARITY_LOCK_ENABLED] ?: false
                 val radioModeName = prefs[KEY_RADIO_LOCK_MODE] ?: CellularRadioMode.AUTO_DEFAULT.name
                 val radioMode = CellularRadioMode.entries.firstOrNull { it.name == radioModeName }
                     ?: CellularRadioMode.AUTO_DEFAULT
                 val hudEnabled = prefs[KEY_FLOATING_HUD_ENABLED] ?: false
+                hudPreferenceEnabled = hudEnabled
                 val mtu = (prefs[KEY_MTU] ?: BoostOptions.DEFAULT_MTU).coerceIn(MIN_MTU, MAX_MTU)
 
                 container.matchCoordinator.activePowerModeLabel = powerMode.name
@@ -164,8 +183,10 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
                         targetAppLabel = targetLabel,
                         gpuDownscale = gpuDownscale,
                         shizukuGpuEnabled = shizukuGpuEnabled,
+                        angleDriverEnabled = angleDriverEnabled,
+                        displayClarityLockEnabled = displayClarityLockEnabled,
                         radioLockMode = radioMode,
-                        floatingHudEnabled = hudEnabled,
+                        floatingHudEnabled = FloatingHudService.isRunning.value || hudEnabled,
                         mtu = mtu,
                     )
                 }
@@ -231,6 +252,20 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    private fun checkOrphanedShizukuBackupOnStartup() {
+        viewModelScope.launch {
+            val isBoostActive = container.tunnelManager.telemetry.value.state == Tunnel.State.UP
+            if (!isBoostActive) {
+                val restored = container.deviceTurboController.restoreIfOrphanedOnStartup(isBoostActive = false)
+                if (restored) {
+                    _uiState.update {
+                        it.copy(statusMessage = "Recovered & restored orphaned Shizuku settings from previous session.")
+                    }
+                }
+            }
+        }
+    }
+
     private fun observeTurboAndHealth() {
         viewModelScope.launch {
             container.turboManager.shizukuState.collect { shizuku ->
@@ -238,6 +273,29 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
                     prev.copy(
                         shizukuStatus = shizuku.status,
                         shizukuMessage = shizuku.message,
+                    )
+                }
+                if (shizuku.status == ShizukuStatus.READY &&
+                    _uiState.value.tunnelState == TunnelDisplayState.DISCONNECTED &&
+                    container.deviceTurboController.hasOrphanedBackup()
+                ) {
+                    val restored = container.deviceTurboController.restoreIfOrphanedOnStartup(isBoostActive = false)
+                    if (restored) {
+                        _uiState.update {
+                            it.copy(statusMessage = "Auto-restored orphaned Shizuku graphics settings.")
+                        }
+                    }
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            container.turboManager.graphicsState.collect { graphics ->
+                _uiState.update { prev ->
+                    prev.copy(
+                        angleDriverActive = graphics.angleDriverActive,
+                        displayClarityLockActive = graphics.displayClarityActive,
+                        detectedMaxHz = graphics.detectedMaxHz,
                     )
                 }
             }
@@ -275,17 +333,24 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
                     )
                 }
 
-                // Automatic THERMAL_GUARD protection: if batteryTempC >= 41.0f during active Boost
-                // with ShizukuStatus == READY, auto-apply 0.85x GPU downscale once and show badge.
+                // Automatic THERMAL_GUARD protection with 3°C hysteresis:
+                // Engage 0.85x render scale when batteryTempC >= 41.0°C;
+                // only restore user's selected scale after cooling to <= 38.0°C.
                 val snapshot = _uiState.value
                 if (snapshot.powerMode == PowerMode.THERMAL_GUARD &&
                     snapshot.tunnelState == TunnelDisplayState.CONNECTED &&
-                    snapshot.shizukuStatus == ShizukuStatus.READY &&
-                    health.batteryTempC >= THERMAL_GUARD_TRIGGER_C &&
-                    !thermalGuardAutoAppliedForBoost
+                    snapshot.shizukuStatus == ShizukuStatus.READY
                 ) {
-                    thermalGuardAutoAppliedForBoost = true
-                    triggerThermalGuardAutoRelief(snapshot.targetPackage)
+                    if (health.batteryTempC >= THERMAL_GUARD_TRIGGER_C && !thermalGuardAutoAppliedForBoost) {
+                        thermalGuardAutoAppliedForBoost = true
+                        triggerThermalGuardAutoRelief(snapshot.targetPackage)
+                    } else if (health.batteryTempC > 0f &&
+                        health.batteryTempC <= THERMAL_GUARD_RECOVERY_C &&
+                        thermalGuardAutoAppliedForBoost
+                    ) {
+                        thermalGuardAutoAppliedForBoost = false
+                        restoreThermalGuardRelief(snapshot.targetPackage, snapshot.gpuDownscale)
+                    }
                 }
             }
         }
@@ -344,19 +409,30 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
 
     private fun triggerThermalGuardAutoRelief(targetPackage: String) {
         viewModelScope.launch {
-            val result = container.turboManager.gpuReliefController.applyGameDownscale(
-                targetGamePackage = targetPackage,
+            val result = container.deviceTurboController.applyGpuRelief(
+                pkg = targetPackage,
                 scale = "0.85",
             )
             _uiState.update { prev ->
                 prev.copy(
                     thermalGuardTriggered = true,
-                    gpuDownscale = if (result.success) "0.85" else prev.gpuDownscale,
                     statusMessage = "Thermal Guard (≥41°C): ${result.summary}",
                 )
             }
-            if (result.success) {
-                container.settingsDataStore.edit { it[KEY_GPU_DOWNSCALE] = "0.85" }
+        }
+    }
+
+    private fun restoreThermalGuardRelief(targetPackage: String, userSelectedScale: String) {
+        viewModelScope.launch {
+            val result = container.deviceTurboController.applyGpuRelief(
+                pkg = targetPackage,
+                scale = userSelectedScale,
+            )
+            _uiState.update { prev ->
+                prev.copy(
+                    thermalGuardTriggered = false,
+                    statusMessage = "Thermal Guard cooled (≤38°C): ${result.summary}",
+                )
             }
         }
     }
@@ -437,6 +513,54 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
             result.fold(
                 onSuccess = { telemetry ->
                     applyDynamicWatchdogInterval(current.powerMode, _uiState.value.matchPhase)
+
+                    // Step 2: Apply configured DeviceTurboController settings if Shizuku is READY
+                    runCatching {
+                        if (container.shizukuBridge.state.value.status == ShizukuStatus.READY ||
+                            container.shizukuBridge.ensureBound(timeoutMs = 2_000L) != null
+                        ) {
+                            if (current.gpuDownscale != "1.0") {
+                                container.deviceTurboController.applyGpuRelief(
+                                    pkg = current.targetPackage,
+                                    scale = current.gpuDownscale,
+                                )
+                            }
+                            if (current.angleDriverEnabled) {
+                                container.deviceTurboController.setAngleDriverEnabled(
+                                    pkg = current.targetPackage,
+                                    enabled = true,
+                                )
+                            }
+                            if (current.displayClarityLockEnabled) {
+                                container.deviceTurboController.applyDisplayClarityLock(
+                                    context = appContext,
+                                    enabled = true,
+                                )
+                            }
+                            if (current.powerMode == PowerMode.UNCHAINED) {
+                                val lockRes = container.turboManager.backgroundLockdownController.engageLockdown(
+                                    protectedGamePackages = setOf(current.targetPackage),
+                                )
+                                if (lockRes.lockedPackages.isNotEmpty()) {
+                                    container.deviceTurboController.recordRestrictedPackagesInBackup(lockRes.lockedPackages)
+                                }
+                            }
+                            if (current.radioLockMode != CellularRadioMode.AUTO_DEFAULT) {
+                                container.turboManager.setCellularRadioMode(current.radioLockMode)
+                            }
+                        }
+                    }
+
+                    // Step 3: Start MatchHeartbeatDetector & BlackBoxRecorder
+                    runCatching { container.matchHeartbeatDetector.startMonitoring() }
+
+                    // Step 4: Start FloatingHudService if toggle enabled and overlay permission granted
+                    runCatching {
+                        if (hudPreferenceEnabled && Settings.canDrawOverlays(appContext)) {
+                            FloatingHudService.start(appContext)
+                        }
+                    }
+
                     _uiState.update {
                         it.copy(
                             tunnelState = TunnelDisplayState.CONNECTED,
@@ -458,13 +582,13 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
 
     fun stopBoost() {
         viewModelScope.launch {
-            container.tunnelManager.stopBoost()
+            runCatching { container.performFullBoostCleanup(stopControlService = true) }
             thermalGuardAutoAppliedForBoost = false
             _uiState.update {
                 it.copy(
                     tunnelState = TunnelDisplayState.DISCONNECTED,
                     thermalGuardTriggered = false,
-                    statusMessage = "Boost disengaged — tunnel closed.",
+                    statusMessage = "Boost disengaged — tunnel closed & tweaks restored.",
                 )
             }
         }
@@ -583,17 +707,81 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun setGpuDownscale(scale: String) {
-        if (scale !in setOf("1.0", "0.85", "0.75")) return
+        if (!DeviceTurboController.isValidRenderScale(scale)) return
         viewModelScope.launch {
             container.settingsDataStore.edit { it[KEY_GPU_DOWNSCALE] = scale }
             _uiState.update { it.copy(gpuDownscale = scale) }
             if (_uiState.value.shizukuStatus == ShizukuStatus.READY) {
-                val res = container.turboManager.gpuReliefController.applyGameDownscale(
-                    targetGamePackage = _uiState.value.targetPackage,
+                val res = container.deviceTurboController.applyGpuRelief(
+                    pkg = _uiState.value.targetPackage,
                     scale = scale,
                 )
                 _uiState.update { it.copy(statusMessage = res.summary) }
             }
+        }
+    }
+
+    fun setAngleDriverEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            container.settingsDataStore.edit { it[KEY_ANGLE_DRIVER_ENABLED] = enabled }
+            _uiState.update { it.copy(angleDriverEnabled = enabled) }
+            val state = _uiState.value
+            if (state.shizukuStatus == ShizukuStatus.READY &&
+                (state.tunnelState == TunnelDisplayState.CONNECTED || !enabled)
+            ) {
+                val res = container.deviceTurboController.setAngleDriverEnabled(
+                    pkg = state.targetPackage,
+                    enabled = enabled,
+                )
+                _uiState.update { it.copy(statusMessage = res.summary) }
+            }
+        }
+    }
+
+    fun setDisplayClarityLockEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            container.settingsDataStore.edit { it[KEY_DISPLAY_CLARITY_LOCK_ENABLED] = enabled }
+            _uiState.update { it.copy(displayClarityLockEnabled = enabled) }
+            val state = _uiState.value
+            if (state.shizukuStatus == ShizukuStatus.READY &&
+                (state.tunnelState == TunnelDisplayState.CONNECTED || !enabled)
+            ) {
+                val res = container.deviceTurboController.applyDisplayClarityLock(
+                    context = appContext,
+                    enabled = enabled,
+                )
+                _uiState.update { it.copy(statusMessage = res.summary) }
+            }
+        }
+    }
+
+    fun warmupGameShaders() {
+        if (_uiState.value.isWarmingShaders) return
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isWarmingShaders = true,
+                    shaderWarmupStatus = "Warming AOT shaders...",
+                )
+            }
+            val result = container.deviceTurboController.warmupGameShaders(_uiState.value.targetPackage)
+            _uiState.update {
+                it.copy(
+                    isWarmingShaders = false,
+                    shaderWarmupStatus = result.message,
+                    statusMessage = result.message,
+                )
+            }
+        }
+    }
+
+    fun clearLastCrashLog() {
+        NetForgeCrashHandler.clearLastCrashLog(appContext)
+        _uiState.update {
+            it.copy(
+                lastCrashLog = null,
+                statusMessage = "Crash log cleared.",
+            )
         }
     }
 
@@ -794,7 +982,11 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
     fun refreshSystemStatuses() {
         container.shizukuBridge.refreshStatus()
         _uiState.update {
-            it.copy(isBatteryUnrestricted = checkBatteryUnrestricted())
+            it.copy(
+                isBatteryUnrestricted = checkBatteryUnrestricted(),
+                detectedMaxHz = DeviceTurboController.detectMaxRefreshRateHz(appContext),
+                lastCrashLog = NetForgeCrashHandler.readLastCrashLog(appContext),
+            )
         }
     }
 
@@ -861,6 +1053,7 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
         const val MAX_MTU = 1420
         private const val MAX_JITTER_HISTORY = 20
         private const val THERMAL_GUARD_TRIGGER_C = 41.0f
+        private const val THERMAL_GUARD_RECOVERY_C = 38.0f
 
         val GROQ_MODELS = listOf(
             "llama-3.3-70b-versatile",
@@ -873,6 +1066,8 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
         private val KEY_TARGET_APP_LABEL = stringPreferencesKey("target_app_label")
         private val KEY_GPU_DOWNSCALE = stringPreferencesKey("gpu_downscale")
         private val KEY_SHIZUKU_GPU_ENABLED = booleanPreferencesKey("shizuku_gpu_enabled")
+        private val KEY_ANGLE_DRIVER_ENABLED = booleanPreferencesKey("angle_driver_enabled")
+        private val KEY_DISPLAY_CLARITY_LOCK_ENABLED = booleanPreferencesKey("display_clarity_lock_enabled")
         private val KEY_RADIO_LOCK_MODE = stringPreferencesKey("radio_lock_mode")
         private val KEY_FLOATING_HUD_ENABLED = booleanPreferencesKey("floating_hud_enabled")
         private val KEY_MTU = intPreferencesKey("mtu")

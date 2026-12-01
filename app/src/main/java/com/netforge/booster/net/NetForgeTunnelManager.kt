@@ -12,6 +12,7 @@ import com.wireguard.android.backend.Tunnel
 import com.wireguard.config.Config
 import com.wireguard.config.Interface
 import com.wireguard.config.Peer
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -76,7 +77,8 @@ class NetForgeTunnelManager private constructor(
     val tunnel = NetForgeTunnel()
     private val goBackend = GoBackend(appContext)
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val exceptionHandler = CoroutineExceptionHandler { _, _ -> }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
     private val stateMutex = Mutex()
 
     private val _telemetry = MutableStateFlow(TunnelTelemetry())
@@ -343,7 +345,71 @@ class NetForgeTunnelManager private constructor(
         }
     }
 
-    suspend fun stopBoost() = stateMutex.withLock {
+    /**
+     * Re-selects the highest-trust endpoint for the newly active physical network
+     * and verifies/re-binds the WireGuard GoBackend tunnel after a debounced transport switch.
+     */
+    suspend fun healTunnelOnNetworkChange(): Result<String> = stateMutex.withLock {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                if (tunnel.state.value != Tunnel.State.UP) {
+                    return@runCatching "Tunnel inactive"
+                }
+                val profile = activeProfile
+                    ?: throw IllegalStateException("No active WARP profile for network self-heal")
+
+                val scanned = runCatching {
+                    endpointScanner.scanTopEndpoints(appContext, topCount = 5)
+                }.getOrDefault(emptyList())
+
+                val best = scanned.maxByOrNull { it.trustScore }
+                    ?.takeIf { scanned.isNotEmpty() }
+                    ?.let { highestTrust ->
+                        // Prefer highest-trust route if its latency is reasonable, otherwise lowest score
+                        val topByScore = scanned.first()
+                        if (highestTrust.trustScore - topByScore.trustScore >= 10 && highestTrust.lossPercent < 15.0) {
+                            highestTrust
+                        } else {
+                            topByScore
+                        }
+                    } ?: activeEndpoint
+                    ?: throw IllegalStateException("No endpoint available to re-bind")
+
+                val (nextConfig, splitSummary) = buildSplitTunnelConfig(
+                    profile = profile,
+                    endpointIp = best.ip,
+                    endpointPort = best.port,
+                    fastestDns = activeDns,
+                    targetPackages = activeOptions.targetPackages,
+                    mtu = activeOptions.mtu,
+                )
+
+                val newState = goBackend.setState(tunnel, Tunnel.State.UP, nextConfig)
+                tunnel.onStateChange(newState)
+
+                activeEndpoint = best
+                if (scanned.size > 1) {
+                    standbyEndpoints = scanned.filterNot { it.endpoint == best.endpoint }.take(2)
+                }
+
+                NetForgeControlService.updateStatus(appContext, best.endpoint)
+                _telemetry.update { prev ->
+                    prev.copy(
+                        state = newState,
+                        pingMs = if (best.avgRttMs > 0.0) best.avgRttMs else prev.pingMs,
+                        jitterMs = if (best.avgJitterMs > 0.0) best.avgJitterMs else prev.jitterMs,
+                        lossPercent = best.lossPercent,
+                        activeEndpoint = best.endpoint,
+                        splitTunnelSummary = splitSummary,
+                        trustScore = best.trustScore,
+                    )
+                }
+                best.endpoint
+            }
+        }
+    }
+
+    suspend fun stopBoost(stopControlService: Boolean = true) = stateMutex.withLock {
         withContext(Dispatchers.IO) {
             watchdogJob?.cancel()
             watchdogJob = null
@@ -360,7 +426,9 @@ class NetForgeTunnelManager private constructor(
                 tunnel.onStateChange(Tunnel.State.DOWN)
             }
 
-            NetForgeControlService.stop(appContext)
+            if (stopControlService) {
+                NetForgeControlService.stop(appContext)
+            }
 
             _telemetry.update { prev ->
                 prev.copy(
@@ -475,7 +543,7 @@ class NetForgeTunnelManager private constructor(
         }
     }
 
-    private fun releaseWifiLock() {
+    internal fun releaseWifiLock() {
         runCatching {
             wifiLock?.let { lock ->
                 if (lock.isHeld) {

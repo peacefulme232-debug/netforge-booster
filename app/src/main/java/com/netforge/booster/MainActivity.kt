@@ -106,6 +106,11 @@ class MainActivity : ComponentActivity() {
                     onSelectTargetGame = viewModel::setTargetGame,
                     onRequestShizukuPermission = viewModel::requestShizukuPermission,
                     onSelectGpuDownscale = viewModel::setGpuDownscale,
+                    onToggleAngleDriver = viewModel::setAngleDriverEnabled,
+                    onToggleDisplayClarityLock = viewModel::setDisplayClarityLockEnabled,
+                    onWarmupGameShaders = viewModel::warmupGameShaders,
+                    onOpenAppInfo = ::openAppInfoSettings,
+                    onClearCrashLog = viewModel::clearLastCrashLog,
                     onSetMtu = viewModel::setMtu,
                     onReregisterWarp = viewModel::reregisterFreeWarp,
                     onImportManualConf = viewModel::importManualWireGuardConf,
@@ -186,6 +191,18 @@ class MainActivity : ComponentActivity() {
             }.onFailure {
                 Toast.makeText(this, "Set NetForge battery usage to Unrestricted in Android Settings.", Toast.LENGTH_LONG).show()
             }
+        }
+    }
+
+    private fun openAppInfoSettings() {
+        runCatching {
+            val intent = Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:$packageName"),
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(intent)
+        }.onFailure {
+            Toast.makeText(this, "Open App Info -> Battery & Auto-Start for NetForge.", Toast.LENGTH_LONG).show()
         }
     }
 }

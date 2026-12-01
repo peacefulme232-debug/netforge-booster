@@ -11,6 +11,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -166,6 +167,39 @@ fun HomeScreen(
 
         // 5. 3-Card Monospace Telemetry Row (PING, JITTER + sparkline, TEMP + gauge)
         TelemetryTriRow(uiState = uiState)
+
+        // 5b. Subtle live status chips when ANGLE Vulkan, Max-Hz Lock, or Thermal Guard 0.85x is engaged
+        if (uiState.angleDriverActive || uiState.displayClarityLockActive || uiState.thermalGuardTriggered) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (uiState.angleDriverActive) {
+                    StatusPillBadge(
+                        icon = Icons.Rounded.Memory,
+                        label = "ANGLE Vulkan",
+                        tint = NeonCyan,
+                    )
+                }
+                if (uiState.displayClarityLockActive) {
+                    StatusPillBadge(
+                        icon = Icons.Rounded.Bolt,
+                        label = "${uiState.detectedMaxHz}Hz Lock",
+                        tint = NeonEmerald,
+                    )
+                }
+                if (uiState.thermalGuardTriggered) {
+                    StatusPillBadge(
+                        icon = Icons.Rounded.LocalFireDepartment,
+                        label = "Thermal Guard 0.85x",
+                        tint = NeonAmber,
+                    )
+                }
+            }
+        }
 
         // 6. Active Route IP / Trust Badge + Scan Fastest Routes Button
         ActiveRouteCard(

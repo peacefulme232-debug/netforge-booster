@@ -27,9 +27,15 @@ class TurboEngineManager private constructor(context: Context) {
     val backgroundLockdownController = BackgroundLockdownController(appContext, shizukuBridge)
     val cellularRadioController = CellularRadioController(appContext, shizukuBridge)
     val thermalRamMonitor = ThermalRamMonitor(appContext, shizukuBridge)
+    val deviceTurboController = DeviceTurboController(
+        context = appContext,
+        shizukuBridge = shizukuBridge,
+        backgroundLockdownController = backgroundLockdownController,
+    )
 
     val shizukuState: StateFlow<ShizukuState> = shizukuBridge.state
     val healthSnapshot: StateFlow<DeviceHealthSnapshot> = thermalRamMonitor.snapshot
+    val graphicsState: StateFlow<GraphicsTurboState> = deviceTurboController.graphicsState
 
     private val _turboState = MutableStateFlow(
         TurboUiState(
@@ -182,6 +188,10 @@ class TurboEngineManager private constructor(context: Context) {
         _turboState.update { it.copy(isBusy = true) }
         return try {
             val parts = mutableListOf<String>()
+            val graphicsRestore = deviceTurboController.restoreAllTweaks()
+            if (graphicsRestore.appliedSteps.isNotEmpty()) {
+                parts += graphicsRestore.summary
+            }
             if (gpuReliefController.isActive()) {
                 parts += gpuReliefController.restoreGpuRelief().summary
             }
