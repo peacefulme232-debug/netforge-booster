@@ -88,7 +88,7 @@ data class NetForgeUiState(
     // Persisted Settings
     val powerMode: PowerMode = PowerMode.SMART_COMBAT,
     val targetPackage: String = BoostOptions.DEFAULT_GAME_PACKAGE,
-    val targetAppLabel: String = DEFAULT_GAME_LABEL,
+    val targetAppLabel: String = NetForgeViewModel.DEFAULT_GAME_LABEL,
     val gpuDownscale: String = "1.0",
     val shizukuGpuEnabled: Boolean = false,
     val radioLockMode: CellularRadioMode = CellularRadioMode.AUTO_DEFAULT,
