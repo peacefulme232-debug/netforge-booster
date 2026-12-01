@@ -79,41 +79,34 @@ class MatchIntelligenceCoordinator private constructor(context: Context) {
                 if (opts.unchainedMode) "UNCHAINED" else "SMART_COMBAT"
             }
 
-            // If triggered manually while idle (no live match recorded), seed a realistic
-            // snapshot from current live telemetry/thermal readings so the user can test immediately.
-            if (isManual && t.state != Tunnel.State.UP) {
+            // On manual analysis when no live match is currently being recorded,
+            // capture a single live telemetry/thermal snapshot (zero fabricated numbers).
+            if (isManual && !blackBoxRecorder.isRecording()) {
                 val now = System.currentTimeMillis()
                 blackBoxRecorder.startRecording(
-                    initialEndpoint = t.activeEndpoint.ifBlank { "162.159.192.1:2408" },
-                    initialFailoverCount = 0,
-                    nowMs = now - 180_000L,
-                )
-                val baseTemp = if (h.batteryTempC > 15f) h.batteryTempC else 36.5f
-                blackBoxRecorder.recordSecond(
-                    sec = 0,
-                    pingMs = if (t.pingMs > 0.0) t.pingMs else 26.0,
-                    jitterMs = if (t.jitterMs > 0.0) t.jitterMs else 3.2,
-                    tempC = baseTemp,
-                    endpoint = t.activeEndpoint.ifBlank { "162.159.192.1:2408" },
-                    currentFailoverCount = 0,
+                    initialEndpoint = t.activeEndpoint.ifBlank { "direct/standby" },
+                    initialFailoverCount = t.failoverCount,
+                    nowMs = now,
+                    targetPackage = targetPkg,
+                    powerMode = powerMode,
                 )
                 blackBoxRecorder.recordSecond(
-                    sec = 180,
-                    pingMs = if (t.pingMs > 0.0) t.pingMs + 4.0 else 31.0,
-                    jitterMs = if (t.jitterMs > 0.0) t.jitterMs + 1.0 else 4.5,
-                    tempC = baseTemp + 1.2f,
-                    endpoint = t.activeEndpoint.ifBlank { "162.159.192.1:2408" },
-                    currentFailoverCount = 0,
+                    sec = 1,
+                    pingMs = t.pingMs,
+                    jitterMs = t.jitterMs,
+                    tempC = h.batteryTempC,
+                    endpoint = t.activeEndpoint.ifBlank { "direct/standby" },
+                    currentFailoverCount = t.failoverCount,
                 )
             }
 
             val saved = blackBoxRecorder.finalizeMatch(
                 targetPackage = targetPkg,
                 powerMode = powerMode,
-                fallbackEndpoint = t.activeEndpoint.ifBlank { "162.159.192.1:2408" },
-                fallbackPingMs = if (t.pingMs > 0.0) t.pingMs else 28.0,
-                fallbackJitterMs = if (t.jitterMs > 0.0) t.jitterMs else 4.0,
-                fallbackTempC = if (h.batteryTempC > 15f) h.batteryTempC else 36.5f,
+                fallbackEndpoint = t.activeEndpoint.ifBlank { "direct/standby" },
+                fallbackPingMs = t.pingMs,
+                fallbackJitterMs = t.jitterMs,
+                fallbackTempC = h.batteryTempC,
                 fallbackFailovers = t.failoverCount,
             )
             _latestSession.value = saved
@@ -127,7 +120,7 @@ class MatchIntelligenceCoordinator private constructor(context: Context) {
     private val _latestSession = MutableStateFlow<MatchSessionEntity?>(null)
     val latestSession: StateFlow<MatchSessionEntity?> = _latestSession.asStateFlow()
 
-    private val _statusMessage = MutableStateFlow("Phase 4 AI Coach ready — auto-detects matches when tunnel is UP.")
+    private val _statusMessage = MutableStateFlow("AI Coach ready — auto-detects matches when tunnel is UP.")
     val statusMessage: StateFlow<String> = _statusMessage.asStateFlow()
 
     @Volatile

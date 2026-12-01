@@ -230,7 +230,7 @@ class NetForgeControlService : Service() {
             if (container != null) {
                 container.launchFullBoostCleanup(stopControlService = false)
             } else {
-                serviceScope.launch {
+                CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler).launch {
                     runCatching { tunnelManager.stopBoost(stopControlService = false) }
                 }
             }

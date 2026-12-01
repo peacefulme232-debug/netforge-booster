@@ -137,6 +137,7 @@ fun HomeScreen(
         // 1. Header: Glowing cyan NetForge title + live status icons
         CommandDeckHeader(
             isConnected = isConnected,
+            shizukuReady = uiState.shizukuStatus == ShizukuStatus.READY,
             thermalGuardTriggered = uiState.thermalGuardTriggered,
             matchPhaseLabel = uiState.matchPhase.name,
         )
@@ -262,6 +263,7 @@ fun HomeScreen(
 @Composable
 private fun CommandDeckHeader(
     isConnected: Boolean,
+    shizukuReady: Boolean,
     thermalGuardTriggered: Boolean,
     matchPhaseLabel: String,
 ) {
@@ -320,8 +322,8 @@ private fun CommandDeckHeader(
             }
             StatusPillBadge(
                 icon = Icons.Rounded.SportsEsports,
-                label = "READY",
-                tint = NeonEmerald,
+                label = if (shizukuReady) "TURBO" else "STD",
+                tint = if (shizukuReady) NeonEmerald else TextMuted,
             )
             StatusPillBadge(
                 icon = Icons.Rounded.Shield,

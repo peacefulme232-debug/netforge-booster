@@ -205,16 +205,21 @@ class NetForgeTunnelManager private constructor(
                     mtu = options.mtu,
                 )
 
-                NetForgeControlService.start(appContext, primary.endpoint)
-
                 val newState = goBackend.setState(tunnel, Tunnel.State.UP, wgConfig)
                 tunnel.onStateChange(newState)
 
+                NetForgeControlService.start(appContext, primary.endpoint)
+
                 if (options.enableLowLatencyWifiLock) {
                     acquireWifiLock()
+                } else {
+                    releaseWifiLock()
                 }
                 if (options.enableCellularKeepalive) {
                     startCellularKeepalivePulse()
+                } else {
+                    cellularPulseJob?.cancel()
+                    cellularPulseJob = null
                 }
 
                 _telemetry.value = TunnelTelemetry(
@@ -509,14 +514,20 @@ class NetForgeTunnelManager private constructor(
                             }
                         } else {
                             consecutiveBadProbes = 0
-                            val networkKey = EndpointScanner.resolveNetworkKey(appContext)
-                            val hourBucket = EndpointScanner.currentHourBucket()
-                            routeScoreDao.adjustTrustScore(
-                                endpoint = current.endpoint,
-                                networkKey = networkKey,
-                                hourBucket = hourBucket,
-                                delta = HEALTHY_TRUST_REWARD,
-                            )
+                            runCatching {
+                                val networkKey = EndpointScanner.resolveNetworkKey(appContext)
+                                val hourBucket = EndpointScanner.currentHourBucket()
+                                routeScoreDao.adjustTrustScore(
+                                    endpoint = current.endpoint,
+                                    networkKey = networkKey,
+                                    hourBucket = hourBucket,
+                                    delta = HEALTHY_TRUST_REWARD,
+                                )
+                                val updatedTrust = (current.trustScore + HEALTHY_TRUST_REWARD).coerceIn(0, 100)
+                                if (updatedTrust != current.trustScore) {
+                                    activeEndpoint = current.copy(trustScore = updatedTrust)
+                                }
+                            }
                         }
                     }
                 }

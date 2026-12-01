@@ -65,7 +65,8 @@ class ShizukuBridge private constructor() {
             ),
         )
             .daemon(false)
-            .processNameSuffix("turbo_shell")
+            .processNameSuffix("shell")
+            .tag("netforge_shell")
             .debuggable(BuildConfig.DEBUG)
             .version(BuildConfig.VERSION_CODE)
     }

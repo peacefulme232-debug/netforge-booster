@@ -582,12 +582,14 @@ class DeviceTurboController(
 
         fun isValidRenderScale(scale: String): Boolean = scale in ALLOWED_RENDER_SCALES
 
+        val SAFE_SETTING_VALUE_REGEX = Regex("^[a-zA-Z0-9._,:-]+$")
+
         fun normalizeSettingValue(raw: String?): String? {
             val trimmed = raw?.trim().orEmpty()
             if (trimmed.isEmpty() || trimmed.equals("null", ignoreCase = true)) {
                 return null
             }
-            return trimmed
+            return trimmed.takeIf { SAFE_SETTING_VALUE_REGEX.matches(it) }
         }
 
         fun buildRenderScalePrimaryCommand(pkg: String, scale: String): String {
@@ -613,13 +615,15 @@ class DeviceTurboController(
         }
 
         fun buildAngleRestoreCommand(origPkgs: String?, origValues: String?): String {
-            val pkgsCmd = if (!origPkgs.isNullOrBlank()) {
-                "settings put global angle_gl_driver_selection_pkgs $origPkgs"
+            val safePkgs = normalizeSettingValue(origPkgs)
+            val safeValues = normalizeSettingValue(origValues)
+            val pkgsCmd = if (safePkgs != null) {
+                "settings put global angle_gl_driver_selection_pkgs $safePkgs"
             } else {
                 "settings delete global angle_gl_driver_selection_pkgs"
             }
-            val valuesCmd = if (!origValues.isNullOrBlank()) {
-                "settings put global angle_gl_driver_selection_values $origValues"
+            val valuesCmd = if (safeValues != null) {
+                "settings put global angle_gl_driver_selection_values $safeValues"
             } else {
                 "settings delete global angle_gl_driver_selection_values"
             }
@@ -647,18 +651,21 @@ class DeviceTurboController(
             transitionScale: String?,
             animatorScale: String?,
         ): String {
-            val winCmd = if (!windowScale.isNullOrBlank()) {
-                "settings put global window_animation_scale $windowScale"
+            val safeWin = normalizeSettingValue(windowScale)
+            val safeTrans = normalizeSettingValue(transitionScale)
+            val safeDur = normalizeSettingValue(animatorScale)
+            val winCmd = if (safeWin != null) {
+                "settings put global window_animation_scale $safeWin"
             } else {
                 "settings delete global window_animation_scale"
             }
-            val transCmd = if (!transitionScale.isNullOrBlank()) {
-                "settings put global transition_animation_scale $transitionScale"
+            val transCmd = if (safeTrans != null) {
+                "settings put global transition_animation_scale $safeTrans"
             } else {
                 "settings delete global transition_animation_scale"
             }
-            val durCmd = if (!animatorScale.isNullOrBlank()) {
-                "settings put global animator_duration_scale $animatorScale"
+            val durCmd = if (safeDur != null) {
+                "settings put global animator_duration_scale $safeDur"
             } else {
                 "settings delete global animator_duration_scale"
             }
@@ -666,13 +673,15 @@ class DeviceTurboController(
         }
 
         fun buildRefreshRateRestoreCommand(minHz: String?, peakHz: String?): String {
-            val minCmd = if (!minHz.isNullOrBlank()) {
-                "settings put system min_refresh_rate $minHz"
+            val safeMin = normalizeSettingValue(minHz)
+            val safePeak = normalizeSettingValue(peakHz)
+            val minCmd = if (safeMin != null) {
+                "settings put system min_refresh_rate $safeMin"
             } else {
                 "settings delete system min_refresh_rate"
             }
-            val peakCmd = if (!peakHz.isNullOrBlank()) {
-                "settings put system peak_refresh_rate $peakHz"
+            val peakCmd = if (safePeak != null) {
+                "settings put system peak_refresh_rate $safePeak"
             } else {
                 "settings delete system peak_refresh_rate"
             }

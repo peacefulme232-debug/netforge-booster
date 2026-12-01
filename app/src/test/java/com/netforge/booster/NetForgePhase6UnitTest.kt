@@ -70,6 +70,10 @@ class NetForgePhase6UnitTest {
             "settings put global angle_gl_driver_selection_pkgs com.prev.game ; settings put global angle_gl_driver_selection_values native",
             DeviceTurboController.buildAngleRestoreCommand(origPkgs = "com.prev.game", origValues = "native"),
         )
+        assertEquals(
+            "settings delete global angle_gl_driver_selection_pkgs ; settings delete global angle_gl_driver_selection_values",
+            DeviceTurboController.buildAngleRestoreCommand(origPkgs = "com.prev; rm -rf /", origValues = "angle && id"),
+        )
 
         // Zero-animation lock & Display Clarity restore
         val zeroAnim = DeviceTurboController.buildZeroAnimationCommand()

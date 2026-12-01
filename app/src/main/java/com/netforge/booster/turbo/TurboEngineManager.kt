@@ -117,7 +117,11 @@ class TurboEngineManager private constructor(context: Context) {
             val result = if (backgroundLockdownController.isActive()) {
                 backgroundLockdownController.restoreLockdown()
             } else {
-                backgroundLockdownController.engageLockdown(protectedGamePackages = protectedGamePackages)
+                backgroundLockdownController.engageLockdown(protectedGamePackages = protectedGamePackages).also { res ->
+                    if (res.lockedPackages.isNotEmpty()) {
+                        deviceTurboController.recordRestrictedPackagesInBackup(res.lockedPackages)
+                    }
+                }
             }
             _turboState.update {
                 it.copy(
@@ -169,6 +173,9 @@ class TurboEngineManager private constructor(context: Context) {
 
             val gpuRes = gpuReliefController.enableGpuRelief(targetGamePackage)
             val lockRes = backgroundLockdownController.engageLockdown(protectedGamePackages)
+            if (lockRes.lockedPackages.isNotEmpty()) {
+                deviceTurboController.recordRestrictedPackagesInBackup(lockRes.lockedPackages)
+            }
             val summary = listOf(gpuRes.summary, lockRes.summary).joinToString("\n")
             _turboState.update {
                 it.copy(

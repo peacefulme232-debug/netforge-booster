@@ -144,8 +144,9 @@ class EndpointScanner(
         }
 
     private fun runIcmpProbe(ip: String): ProbeResult? {
+        var process: Process? = null
         return try {
-            val process = ProcessBuilder(
+            process = ProcessBuilder(
                 "/system/bin/ping",
                 "-c",
                 PROBE_COUNT.toString(),
@@ -157,7 +158,7 @@ class EndpointScanner(
             ).redirectErrorStream(true).start()
 
             val output = process.inputStream.bufferedReader().use { it.readText() }
-            process.waitFor()
+            process.waitFor(4L, java.util.concurrent.TimeUnit.SECONDS)
 
             val rtts = PING_TIME_REGEX.findAll(output)
                 .mapNotNull { it.groupValues[1].toDoubleOrNull() }
@@ -179,6 +180,8 @@ class EndpointScanner(
             )
         } catch (_: Exception) {
             null
+        } finally {
+            runCatching { process?.destroyForcibly() }
         }
     }
 

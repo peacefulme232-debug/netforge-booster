@@ -81,6 +81,6 @@ class NetForgeShellUserService() : IShellService.Stub() {
 
     companion object {
         const val EXIT_PREFIX = "__NETFORGE_EXIT__="
-        private const val MAX_OUTPUT_CHARS = 64 * 1024
+        private const val MAX_OUTPUT_CHARS = 8 * 1024
     }
 }

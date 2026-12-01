@@ -317,7 +317,7 @@ class GroqCoachClient(
             val bullet4 = when {
                 thermalIssue && networkIssue -> "• Next-Match Tweak: Drop in-game graphics one step, remove your phone case, and enable LTE Lock or Shizuku GPU Relief before queueing."
                 thermalIssue -> "• Next-Match Tweak: Enable Shizuku GPU Relief, lower screen brightness by 15%, and avoid charging while playing to stay under 40°C."
-                networkIssue -> "• Next-Match Tweak: Turn on Safe LTE Lock (to stop 5G/4G tower ping-pong) and tap 'Test WARP Register & Scan' to refresh your top Anycast route."
+                networkIssue -> "• Next-Match Tweak: Turn on Safe LTE Lock (to stop 5G/4G tower ping-pong) and tap 'Scan Fastest Routes' to refresh your top Anycast route."
                 else -> "• Next-Match Tweak: Keep this exact WARP route and Turbo preset—NetForge boosted its Route Trust score for your next session."
             }
 

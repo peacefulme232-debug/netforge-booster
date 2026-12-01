@@ -186,7 +186,7 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
                         angleDriverEnabled = angleDriverEnabled,
                         displayClarityLockEnabled = displayClarityLockEnabled,
                         radioLockMode = radioMode,
-                        floatingHudEnabled = FloatingHudService.isRunning.value || hudEnabled,
+                        floatingHudEnabled = FloatingHudService.isRunning.value,
                         mtu = mtu,
                     )
                 }
@@ -686,7 +686,8 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
 
     fun toggleShizukuGpuRelief(enable: Boolean) {
         viewModelScope.launch {
-            val targetPkg = _uiState.value.targetPackage
+            val state = _uiState.value
+            val targetPkg = state.targetPackage
             val currentlyActive = container.turboManager.gpuReliefController.isActive()
             val result = if (enable && !currentlyActive) {
                 container.turboManager.toggleGpuRelief(targetPkg)
@@ -694,6 +695,14 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
                 container.turboManager.toggleGpuRelief(targetPkg)
             } else {
                 null
+            }
+            if (state.shizukuStatus == ShizukuStatus.READY) {
+                val targetScale = if (enable) state.gpuDownscale else "1.0"
+                if (enable && targetScale != "1.0") {
+                    container.deviceTurboController.applyGpuRelief(targetPkg, targetScale)
+                } else if (!enable) {
+                    container.deviceTurboController.applyGpuRelief(targetPkg, "1.0")
+                }
             }
             val nowActive = container.turboManager.gpuReliefController.isActive()
             container.settingsDataStore.edit { it[KEY_SHIZUKU_GPU_ENABLED] = nowActive }

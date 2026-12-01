@@ -6,9 +6,16 @@
 -keep class com.netforge.booster.turbo.IShellService** { *; }
 -keep class com.netforge.booster.turbo.NetForgeShellUserService { *; }
 
-# Keep kotlinx.serialization generated serializers
--keepattributes *Annotation*, InnerClasses
+# Keep kotlinx.serialization @Serializable classes and generated serializers
+-keepattributes *Annotation*, InnerClasses, Signature
 -dontnote kotlinx.serialization.AnnotationsKt
+-keep,includedescriptorclasses class com.netforge.booster.**$$serializer { *; }
+-keepclassmembers @kotlinx.serialization.Serializable class com.netforge.booster.** {
+    *** Companion;
+}
+-keepclasseswithmembers @kotlinx.serialization.Serializable class com.netforge.booster.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
 -keepclassmembers class kotlinx.serialization.json.** {
     *** Companion;
 }
