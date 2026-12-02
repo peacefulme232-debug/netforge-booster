@@ -24,6 +24,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
@@ -66,6 +67,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -76,6 +78,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
@@ -109,6 +112,7 @@ fun SettingsScreen(
     onToggleFirewallWhitelist: (String) -> Unit,
     onStartWirelessAdbPairing: () -> Unit,
     onReconnectWirelessAdb: () -> Unit,
+    onPairWirelessAdbManual: (portText: String, code: String) -> Unit,
     onRequestShizukuPermission: () -> Unit,
     onSelectGpuDownscale: (String) -> Unit,
     onSelectFpsCap: (Int?) -> Unit,
@@ -125,11 +129,13 @@ fun SettingsScreen(
     val context = LocalContext.current
     var apiKeyDraft by remember(uiState.groqApiKey) { mutableStateOf(uiState.groqApiKey) }
     var selectedModelDraft by remember(uiState.groqModel) { mutableStateOf(uiState.groqModel) }
+    var mtuDraft by remember(uiState.mtu) { mutableFloatStateOf(uiState.mtu.toFloat()) }
     var showApiKey by remember { mutableStateOf(false) }
     var crashLogExpanded by remember { mutableStateOf(false) }
 
     var showGamePickerDialog by remember { mutableStateOf(false) }
     var showManualConfDialog by remember { mutableStateOf(false) }
+    var showManualPairDialog by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -437,6 +443,7 @@ fun SettingsScreen(
                         containerColor = NeonCyan,
                         contentColor = ObsidianBackground,
                     ),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                 ) {
                     Text(
                         text = "Pair Wireless ADB",
@@ -444,6 +451,8 @@ fun SettingsScreen(
                         fontWeight = FontWeight.Bold,
                         fontFamily = FontFamily.Monospace,
                         maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
 
@@ -453,6 +462,7 @@ fun SettingsScreen(
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(10.dp),
                         border = BorderStroke(1.dp, NeonEmerald),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                     ) {
                         Text(
                             text = "Reconnect",
@@ -461,9 +471,30 @@ fun SettingsScreen(
                             fontWeight = FontWeight.Bold,
                             fontFamily = FontFamily.Monospace,
                             maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
+            }
+
+            OutlinedButton(
+                onClick = { showManualPairDialog = true },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.6f)),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+            ) {
+                Text(
+                    text = "Manual Pair (Port + Code)",
+                    color = NeonCyan,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
 
             HorizontalDivider(color = ObsidianCardBorder, thickness = 1.dp)
@@ -733,7 +764,7 @@ fun SettingsScreen(
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text(
-                    text = "${uiState.mtu} bytes",
+                    text = "${mtuDraft.roundToInt()} bytes",
                     color = NeonCyan,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
@@ -742,8 +773,9 @@ fun SettingsScreen(
             }
 
             Slider(
-                value = uiState.mtu.toFloat(),
-                onValueChange = { onSetMtu(it.roundToInt()) },
+                value = mtuDraft,
+                onValueChange = { mtuDraft = it },
+                onValueChangeFinished = { onSetMtu(mtuDraft.roundToInt()) },
                 valueRange = NetForgeViewModel.MIN_MTU.toFloat()..NetForgeViewModel.MAX_MTU.toFloat(),
                 steps = 13,
                 colors = SliderDefaults.colors(
@@ -762,6 +794,7 @@ fun SettingsScreen(
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(12.dp),
                     border = BorderStroke(1.dp, NeonCyan),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Refresh,
@@ -776,6 +809,7 @@ fun SettingsScreen(
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace,
                         maxLines = 1,
+                        softWrap = false,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
@@ -785,6 +819,7 @@ fun SettingsScreen(
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(12.dp),
                     border = BorderStroke(1.dp, ObsidianCardBorder),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.UploadFile,
@@ -799,15 +834,18 @@ fun SettingsScreen(
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace,
                         maxLines = 1,
+                        softWrap = false,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
 
             uiState.warpStatusMessage?.let { msg ->
+                val isError = msg.contains("failed", ignoreCase = true) ||
+                    msg.contains("error", ignoreCase = true)
                 Text(
                     text = msg,
-                    color = NeonEmerald,
+                    color = if (isError) NeonCrimson else NeonEmerald,
                     fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace,
                 )
@@ -874,6 +912,7 @@ fun SettingsScreen(
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(12.dp),
                     border = BorderStroke(1.dp, NeonAmber),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                 ) {
                     Text(
                         text = "Unrestrict Battery",
@@ -882,6 +921,7 @@ fun SettingsScreen(
                         fontWeight = FontWeight.Bold,
                         fontFamily = FontFamily.Monospace,
                         maxLines = 1,
+                        softWrap = false,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
@@ -891,6 +931,7 @@ fun SettingsScreen(
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(12.dp),
                     border = BorderStroke(1.dp, ObsidianCardBorder),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
@@ -906,6 +947,7 @@ fun SettingsScreen(
                         fontWeight = FontWeight.Bold,
                         fontFamily = FontFamily.Monospace,
                         maxLines = 1,
+                        softWrap = false,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
@@ -982,6 +1024,7 @@ fun SettingsScreen(
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(10.dp),
                         border = BorderStroke(1.dp, NeonCyan),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.ContentCopy,
@@ -995,6 +1038,8 @@ fun SettingsScreen(
                             color = NeonCyan,
                             fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            softWrap = false,
                         )
                     }
 
@@ -1004,6 +1049,7 @@ fun SettingsScreen(
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(10.dp),
                         border = BorderStroke(1.dp, NeonCrimson),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.DeleteOutline,
@@ -1017,6 +1063,8 @@ fun SettingsScreen(
                             color = NeonCrimson,
                             fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            softWrap = false,
                         )
                     }
                 }
@@ -1045,6 +1093,16 @@ fun SettingsScreen(
                 showManualConfDialog = false
             },
             onDismiss = { showManualConfDialog = false },
+        )
+    }
+
+    if (showManualPairDialog) {
+        ManualPairAdbDialog(
+            onPair = { portText, code ->
+                onPairWirelessAdbManual(portText, code)
+                showManualPairDialog = false
+            },
+            onDismiss = { showManualPairDialog = false },
         )
     }
 }
@@ -1283,6 +1341,96 @@ private fun ImportManualConfDialog(
                 ),
             ) {
                 Text("Import", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel", color = TextSecondary)
+            }
+        },
+    )
+}
+
+@Composable
+private fun ManualPairAdbDialog(
+    onPair: (portText: String, code: String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var portText by remember { mutableStateOf("") }
+    var codeText by remember { mutableStateOf("") }
+    val cleanCode = codeText.filter { it.isDigit() }
+    val validPort = portText.trim().toIntOrNull()?.let { it in 1..65535 } == true
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = ObsidianCard,
+        titleContentColor = NeonCyan,
+        textContentColor = TextPrimary,
+        title = {
+            Text(
+                text = "Manual Wireless ADB Pair",
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "Open Developer Options -> Wireless Debugging -> Pair device with pairing code, then enter the port and 6-digit code shown on screen.",
+                    color = TextSecondary,
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp,
+                )
+                OutlinedTextField(
+                    value = portText,
+                    onValueChange = { input -> portText = input.filter { it.isDigit() }.take(5) },
+                    label = { Text("Pairing Port (e.g. 37123)", fontSize = 12.sp) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = NeonCyan,
+                        unfocusedBorderColor = ObsidianCardBorder,
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary,
+                        focusedLabelColor = NeonCyan,
+                        unfocusedLabelColor = TextSecondary,
+                        cursorColor = NeonCyan,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = codeText,
+                    onValueChange = { input -> codeText = input.filter { it.isDigit() }.take(6) },
+                    label = { Text("6-Digit Pairing Code", fontSize = 12.sp) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = NeonCyan,
+                        unfocusedBorderColor = ObsidianCardBorder,
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary,
+                        focusedLabelColor = NeonCyan,
+                        unfocusedLabelColor = TextSecondary,
+                        cursorColor = NeonCyan,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onPair(portText, cleanCode) },
+                enabled = validPort && cleanCode.length == 6,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = NeonCyan,
+                    contentColor = ObsidianBackground,
+                ),
+            ) {
+                Text("Pair & Connect", fontWeight = FontWeight.Bold)
             }
         },
         dismissButton = {

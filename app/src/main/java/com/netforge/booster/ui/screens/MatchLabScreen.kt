@@ -23,15 +23,22 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -50,6 +57,7 @@ import com.netforge.booster.ai.TimelinePoint
 import com.netforge.booster.data.MatchSessionEntity
 import com.netforge.booster.ui.NetForgeUiState
 import com.netforge.booster.ui.theme.NeonAmber
+import com.netforge.booster.ui.theme.NeonCrimson
 import com.netforge.booster.ui.theme.NeonCyan
 import com.netforge.booster.ui.theme.NeonEmerald
 import com.netforge.booster.ui.theme.ObsidianBackground
@@ -72,7 +80,11 @@ fun MatchLabScreen(
     contentPadding: PaddingValues,
     onAnalyzeNow: () -> Unit,
     onSelectSession: (Long) -> Unit,
+    onDeleteSession: (Long) -> Unit,
+    onClearAllSessions: () -> Unit,
 ) {
+    var showClearAllDialog by remember { mutableStateOf(false) }
+
     val selectedSession = remember(uiState.matchSessions, uiState.selectedSessionId) {
         uiState.matchSessions.firstOrNull { it.id == uiState.selectedSessionId }
             ?: uiState.matchSessions.firstOrNull()
@@ -101,12 +113,19 @@ fun MatchLabScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp),
+                ) {
                     Text(
                         text = "Match Lab",
                         color = NeonCyan,
                         fontSize = 20.sp,
                         fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
                     )
                     Text(
                         text = if (uiState.matchPhase == MatchPhase.IN_MATCH) {
@@ -118,6 +137,9 @@ fun MatchLabScreen(
                         fontSize = 10.sp,
                         fontFamily = FontFamily.Monospace,
                         letterSpacing = 0.8.sp,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
 
@@ -178,17 +200,41 @@ fun MatchLabScreen(
             )
         }
 
-        // Match History Section Header
+        // Match History Section Header + Clear All
         item {
-            Text(
-                text = "PAST MATCH SESSIONS (${uiState.matchSessions.size})",
-                color = TextSecondary,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace,
-                letterSpacing = 0.9.sp,
-                modifier = Modifier.padding(top = 4.dp),
-            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "PAST MATCH SESSIONS (${uiState.matchSessions.size})",
+                    color = TextSecondary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    letterSpacing = 0.9.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (uiState.matchSessions.isNotEmpty()) {
+                    TextButton(
+                        onClick = { showClearAllDialog = true },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            text = "Clear",
+                            color = NeonCrimson,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
+                }
+            }
         }
 
         if (uiState.matchSessions.isEmpty()) {
@@ -232,9 +278,53 @@ fun MatchLabScreen(
                     session = session,
                     selected = session.id == selectedSession?.id,
                     onClick = { onSelectSession(session.id) },
+                    onDelete = { onDeleteSession(session.id) },
                 )
             }
         }
+    }
+
+    if (showClearAllDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearAllDialog = false },
+            containerColor = ObsidianCard,
+            titleContentColor = NeonCrimson,
+            textContentColor = TextPrimary,
+            title = {
+                Text(
+                    text = "Clear All Match History?",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                )
+            },
+            text = {
+                Text(
+                    text = "This permanently removes all ${uiState.matchSessions.size} saved match sessions and AI Coach reports.",
+                    fontSize = 12.sp,
+                    color = TextSecondary,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showClearAllDialog = false
+                        onClearAllSessions()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = NeonCrimson,
+                        contentColor = Color.White,
+                    ),
+                ) {
+                    Text("Clear All", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearAllDialog = false }) {
+                    Text("Cancel", color = TextSecondary)
+                }
+            },
+        )
     }
 }
 
@@ -347,7 +437,7 @@ private fun DualLineTelemetryGraphCard(
                 }
             }
 
-            if (points.size < 2) {
+            if (points.isEmpty()) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -362,6 +452,62 @@ private fun DualLineTelemetryGraphCard(
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace,
                     )
+                }
+            } else if (points.size == 1) {
+                val snap = points.first()
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = ObsidianSurfaceElevated,
+                    border = BorderStroke(1.dp, ObsidianCardBorder),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            text = "INSTANT SNAPSHOT TELEMETRY SUMMARY",
+                            color = NeonCyan,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                            letterSpacing = 0.7.sp,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            SnapshotMetricCell(
+                                label = "PING",
+                                value = if (snap.pingMs > 0.0) String.format(Locale.US, "%.0fms", snap.pingMs) else "--",
+                                valueColor = NeonCyan,
+                                modifier = Modifier.weight(1f),
+                            )
+                            SnapshotMetricCell(
+                                label = "JITTER",
+                                value = String.format(Locale.US, "%.1fms", snap.jitterMs),
+                                valueColor = if (snap.jitterMs >= 10.0) NeonAmber else NeonEmerald,
+                                modifier = Modifier.weight(1f),
+                            )
+                            SnapshotMetricCell(
+                                label = "TEMP",
+                                value = if (snap.tempC > 0f) String.format(Locale.US, "%.1f°C", snap.tempC) else "--",
+                                valueColor = if (snap.tempC >= 41.0f) NeonAmber else NeonEmerald,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        Text(
+                            text = "Route: ${session?.activeEndpoint?.ifBlank { "direct/standby" } ?: "direct/standby"}",
+                            color = TextSecondary,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             } else {
                 val maxPing = (points.maxOfOrNull { it.pingMs } ?: 100.0).coerceAtLeast(40.0)
@@ -469,10 +615,45 @@ private fun LegendDot(color: Color, label: String) {
 }
 
 @Composable
+private fun SnapshotMetricCell(
+    label: String,
+    value: String,
+    valueColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(ObsidianCard)
+            .padding(horizontal = 8.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Text(
+            text = label,
+            color = TextMuted,
+            fontSize = 9.sp,
+            fontFamily = FontFamily.Monospace,
+            maxLines = 1,
+        )
+        Text(
+            text = value,
+            color = valueColor,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.ExtraBold,
+            fontFamily = FontFamily.Monospace,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
 private fun MatchHistoryCard(
     session: MatchSessionEntity,
     selected: Boolean,
     onClick: () -> Unit,
+    onDelete: () -> Unit,
 ) {
     val dateLabel = remember(session.startedAt) {
         SimpleDateFormat("MMM dd • HH:mm", Locale.US).format(Date(session.startedAt))
@@ -507,14 +688,33 @@ private fun MatchHistoryCard(
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
                     fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
-                Text(
-                    text = session.powerMode,
-                    color = NeonEmerald,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = FontFamily.Monospace,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = session.powerMode,
+                        color = NeonEmerald,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                    IconButton(
+                        onClick = onDelete,
+                        modifier = Modifier.size(26.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = "Delete session",
+                            tint = TextMuted,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
             }
             Text(
                 text = String.format(

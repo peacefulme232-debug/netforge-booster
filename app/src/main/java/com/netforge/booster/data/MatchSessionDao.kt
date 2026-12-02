@@ -34,4 +34,9 @@ interface MatchSessionDao {
         """,
     )
     suspend fun pruneOldSessions(keepCount: Int = 50)
+    @Query("DELETE FROM match_sessions WHERE id = :sessionId")
+    suspend fun deleteById(sessionId: Long)
+
+    @Query("DELETE FROM match_sessions")
+    suspend fun deleteAll()
 }

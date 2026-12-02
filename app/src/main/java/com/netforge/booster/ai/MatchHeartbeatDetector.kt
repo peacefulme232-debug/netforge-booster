@@ -1,6 +1,9 @@
 package com.netforge.booster.ai
 
+import android.content.Context
+import android.content.pm.PackageManager
 import android.net.TrafficStats
+import android.os.Build
 import com.netforge.booster.net.NetForgeTunnelManager
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -125,7 +128,9 @@ class HeartbeatStateMachine {
  * without touching game memory or processes (100% anti-cheat safe).
  */
 class MatchHeartbeatDetector(
+    private val appContext: Context,
     private val tunnelManager: NetForgeTunnelManager,
+    private val targetPackageProvider: () -> String,
     private val onMatchStarted: () -> Unit,
     private val onMatchTick: (liveSec: Int) -> Unit,
     private val onMatchFinished: suspend (durationSec: Int, isManual: Boolean) -> Unit,
@@ -149,6 +154,9 @@ class MatchHeartbeatDetector(
     @Volatile
     private var boostActive: Boolean = false
 
+    @Volatile
+    private var manualAnalysisActive: Boolean = false
+
     fun startMonitoring() {
         boostActive = true
         if (pollingJob?.isActive == true) return
@@ -157,30 +165,36 @@ class MatchHeartbeatDetector(
 
         pollingJob = scope.launch {
             var lastSampleBytes: Long? = null
-            var lastSampleWasTunnel = false
+            var lastSampleSourceKey = SOURCE_NONE
 
             while (isActive && boostActive) {
                 try {
                     val tunnelBytes = tunnelManager.readTunnelTotalBytes()
                     val currentBytes: Long?
-                    val isTunnel: Boolean
+                    val sourceKey: Int
 
                     if (tunnelBytes != null) {
                         currentBytes = tunnelBytes
-                        isTunnel = true
+                        sourceKey = SOURCE_TUNNEL
                     } else {
-                        currentBytes = readFallbackTrafficStatsBytes()
-                        isTunnel = false
+                        val uidSample = readTargetUidTrafficStatsBytes()
+                        if (uidSample != null) {
+                            currentBytes = uidSample.first
+                            sourceKey = uidSample.second
+                        } else {
+                            currentBytes = readFallbackTrafficStatsBytes()
+                            sourceKey = SOURCE_TOTAL
+                        }
                     }
 
-                    val deltaBytes = if (currentBytes != null && lastSampleBytes != null && isTunnel == lastSampleWasTunnel) {
+                    val deltaBytes = if (currentBytes != null && lastSampleBytes != null && sourceKey == lastSampleSourceKey) {
                         (currentBytes - lastSampleBytes).coerceAtLeast(0L)
                     } else {
                         0L
                     }
 
                     lastSampleBytes = currentBytes
-                    lastSampleWasTunnel = isTunnel
+                    lastSampleSourceKey = sourceKey
 
                     val transition = stateMachine.onTick(deltaBytes)
                     syncFlows()
@@ -227,23 +241,46 @@ class MatchHeartbeatDetector(
     suspend fun triggerManualAnalysis() {
         val prevPhase = _phase.value
         val recordedSeconds = _liveMatchSeconds.value
+        manualAnalysisActive = true
         _phase.value = MatchPhase.ANALYZING
         try {
             onMatchFinished(recordedSeconds, true)
         } finally {
+            manualAnalysisActive = false
             if (prevPhase == MatchPhase.IN_MATCH) {
                 stateMachine.onAnalysisFinished(boostActive)
-                syncFlows()
-            } else {
-                _phase.value = if (boostActive) MatchPhase.LOBBY else MatchPhase.IDLE
             }
+            syncFlows()
         }
     }
 
     private fun syncFlows() {
-        _phase.value = stateMachine.phase
+        if (!manualAnalysisActive) {
+            _phase.value = stateMachine.phase
+        }
         _liveMatchSeconds.value = stateMachine.liveMatchSeconds
     }
+
+    private fun readTargetUidTrafficStatsBytes(): Pair<Long, Int>? = runCatching {
+        val targetPkg = targetPackageProvider().trim()
+        if (targetPkg.isEmpty()) return null
+        val pm = appContext.packageManager
+        val appInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getApplicationInfo(targetPkg, PackageManager.ApplicationInfoFlags.of(0L))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getApplicationInfo(targetPkg, 0)
+        }
+        val uid = appInfo.uid
+        if (uid < 0) return null
+        val rx = TrafficStats.getUidRxBytes(uid)
+        val tx = TrafficStats.getUidTxBytes(uid)
+        if (rx == TrafficStats.UNSUPPORTED.toLong() || tx == TrafficStats.UNSUPPORTED.toLong()) {
+            null
+        } else {
+            (rx + tx).coerceAtLeast(0L) to uid
+        }
+    }.getOrNull()
 
     private fun readFallbackTrafficStatsBytes(): Long? = runCatching {
         val rx = TrafficStats.getTotalRxBytes()
@@ -257,5 +294,8 @@ class MatchHeartbeatDetector(
 
     companion object {
         private const val POLL_INTERVAL_MS = 1_000L
+        private const val SOURCE_NONE = -3
+        private const val SOURCE_TOTAL = -2
+        private const val SOURCE_TUNNEL = -1
     }
 }

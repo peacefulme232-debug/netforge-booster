@@ -3,7 +3,9 @@ package com.netforge.booster.ai
 import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.app.NotificationCompat
@@ -12,6 +14,7 @@ import androidx.core.content.ContextCompat
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.netforge.booster.MainActivity
 import com.netforge.booster.R
 import com.netforge.booster.data.MatchSessionEntity
 import kotlinx.coroutines.Dispatchers
@@ -241,10 +244,21 @@ class GroqCoachClient(
                 session.peakTempC,
             )
 
+            val openIntent = Intent(appContext, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            }
+            val contentPendingIntent = PendingIntent.getActivity(
+                appContext,
+                NOTIFICATION_ID,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+
             val notification = NotificationCompat.Builder(appContext, NOTIFICATION_CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_launcher_foreground)
                 .setContentTitle("NetForge Match Report Ready")
                 .setContentText(summaryText)
+                .setContentIntent(contentPendingIntent)
                 .setAutoCancel(true)
                 .setPriority(NotificationCompat.PRIORITY_DEFAULT)
                 .build()
@@ -314,11 +328,23 @@ class GroqCoachClient(
 
             val bullet3 = "• Route Memory: Endpoint ${session.activeEndpoint.ifBlank { "direct/standby" }} was scored for this time window (${session.powerMode} mode)."
 
+            val isZeroDetour = session.activeEndpoint.contains("direct", ignoreCase = true) ||
+                session.activeEndpoint.contains("zero-detour", ignoreCase = true) ||
+                session.activeEndpoint.contains("firewall", ignoreCase = true)
+
             val bullet4 = when {
-                thermalIssue && networkIssue -> "• Next-Match Tweak: Drop in-game graphics one step, remove your phone case, and enable LTE Lock or Shizuku GPU Relief before queueing."
-                thermalIssue -> "• Next-Match Tweak: Enable Shizuku GPU Relief, lower screen brightness by 15%, and avoid charging while playing to stay under 40°C."
-                networkIssue -> "• Next-Match Tweak: Turn on Safe LTE Lock (to stop 5G/4G tower ping-pong) and tap 'Scan Fastest Routes' to refresh your top Anycast route."
-                else -> "• Next-Match Tweak: Keep this exact WARP route and Turbo preset—NetForge boosted its Route Trust score for your next session."
+                thermalIssue && networkIssue -> "• Next-Match Tweak: Drop in-game graphics one step, remove your phone case, and enable LTE Lock or Turbo GPU Relief before queueing."
+                thermalIssue -> "• Next-Match Tweak: Enable Turbo GPU Relief, lower screen brightness by 15%, and avoid charging while playing to stay under 40°C."
+                networkIssue -> if (isZeroDetour) {
+                    "• Next-Match Tweak: Turn on Safe LTE Lock (to stop 5G/4G tower ping-pong) and tap 'Purge Background RAM & Refresh Ping' before queueing."
+                } else {
+                    "• Next-Match Tweak: Turn on Safe LTE Lock (to stop 5G/4G tower ping-pong) and tap 'Scan Fastest Routes' to refresh your top Anycast route."
+                }
+                else -> if (isZeroDetour) {
+                    "• Next-Match Tweak: Keep Zero-Detour Firewall and this Turbo preset—your direct carrier path stayed clean and locked in."
+                } else {
+                    "• Next-Match Tweak: Keep this exact WARP route and Turbo preset—NetForge boosted its Route Trust score for your next session."
+                }
             }
 
             return listOf(bullet1, bullet2, bullet3, bullet4).joinToString("\n")

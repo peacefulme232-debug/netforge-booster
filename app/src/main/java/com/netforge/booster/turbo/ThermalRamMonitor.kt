@@ -65,6 +65,21 @@ class ThermalRamMonitor(
     private var monitorJob: Job? = null
 
     @Volatile
+    private var sfTimestatsEnabled: Boolean = false
+
+    @Volatile
+    private var lastPmHeadroomPollMs: Long = 0L
+
+    @Volatile
+    private var cachedPmHeadroom: Float? = null
+
+    @Volatile
+    private var lastShellHeadroomPollMs: Long = 0L
+
+    @Volatile
+    private var cachedShellHeadroom: Float? = null
+
+    @Volatile
     var targetGamePackage: String = "com.activision.callofduty.shooter"
 
     fun startMonitoring(intervalMs: Long = 2_000L) {
@@ -107,13 +122,22 @@ class ThermalRamMonitor(
             liveFps = pollRealLiveFps()
             if (liveFps != null) shellEnhanced = true
 
-            // 3. Android 15 (API 35+) thermal headroom via cmd thermalservice headroom 10
+            // 3. Android 15 (API 35+) thermal headroom via cmd thermalservice headroom 10 (rate-limited 12s)
             if (Build.VERSION.SDK_INT >= 35) {
-                val hrRes = shell.execute("cmd thermalservice headroom 10", timeoutSec = 3)
-                if (hrRes.success && hrRes.output.isNotBlank()) {
-                    parseThermalHeadroomOutput(hrRes.output)?.let { resolvedHeadroom = it }
+                val nowMs = System.currentTimeMillis()
+                if (nowMs - lastShellHeadroomPollMs >= HEADROOM_POLL_INTERVAL_MS) {
+                    lastShellHeadroomPollMs = nowMs
+                    val hrRes = shell.execute("cmd thermalservice headroom 10", timeoutSec = 3)
+                    if (hrRes.success && hrRes.output.isNotBlank()) {
+                        parseThermalHeadroomOutput(hrRes.output)?.let {
+                            cachedShellHeadroom = it
+                        }
+                    }
                 }
+                cachedShellHeadroom?.let { resolvedHeadroom = it }
             }
+        } else {
+            sfTimestatsEnabled = false
         }
 
         val severity = classifyThermalSeverity(
@@ -139,16 +163,23 @@ class ThermalRamMonitor(
     }
 
     private suspend fun pollRealLiveFps(): Int? {
-        // Primary: SurfaceFlinger --timestats -dump
-        val sfRes = shell.execute("dumpsys SurfaceFlinger --timestats -dump", timeoutSec = 3)
-        if (sfRes.success && sfRes.output.isNotBlank()) {
-            val sfFps = parseSurfaceFlingerFps(sfRes.output)
-            if (sfFps != null) return sfFps
+        // Primary: SurfaceFlinger --timestats (enable+clear on first poll, dump+clear every 2s after)
+        if (!sfTimestatsEnabled) {
+            val enableRes = shell.execute("dumpsys SurfaceFlinger --timestats -enable -clear", timeoutSec = 3)
+            if (enableRes.success || shell.isConnected()) {
+                sfTimestatsEnabled = true
+            }
+        } else {
+            val sfRes = shell.execute("dumpsys SurfaceFlinger --timestats -dump -clear", timeoutSec = 3)
+            if (sfRes.success && sfRes.output.isNotBlank()) {
+                val sfFps = parseSurfaceFlingerFps(sfRes.output)
+                if (sfFps != null) return sfFps
+            }
         }
 
-        // Fallback: dumpsys gfxinfo <pkg> framestats
+        // Fallback: dumpsys gfxinfo <pkg> framestats reset (clears stale frames after read)
         val pkg = targetGamePackage.takeIf { DeviceTurboController.isValidPackage(it) } ?: return null
-        val gfxRes = shell.execute("dumpsys gfxinfo $pkg framestats", timeoutSec = 3)
+        val gfxRes = shell.execute("dumpsys gfxinfo $pkg framestats reset", timeoutSec = 3)
         if (gfxRes.success && gfxRes.output.isNotBlank()) {
             return parseGfxInfoFramestatsFps(gfxRes.output)
         }
@@ -208,12 +239,17 @@ class ThermalRamMonitor(
                 else -> "UNKNOWN"
             }
             val headroom = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                try {
-                    val raw = pm.getThermalHeadroom(10)
-                    if (raw.isNaN() || raw < 0f) null else raw
-                } catch (_: Throwable) {
-                    null
+                val nowMs = System.currentTimeMillis()
+                if (nowMs - lastPmHeadroomPollMs >= HEADROOM_POLL_INTERVAL_MS) {
+                    lastPmHeadroomPollMs = nowMs
+                    cachedPmHeadroom = try {
+                        val raw = pm.getThermalHeadroom(10)
+                        if (raw.isNaN() || raw < 0f) null else raw
+                    } catch (_: Throwable) {
+                        null
+                    }
                 }
+                cachedPmHeadroom
             } else {
                 null
             }
@@ -224,6 +260,7 @@ class ThermalRamMonitor(
     }
 
     companion object {
+        private const val HEADROOM_POLL_INTERVAL_MS = 12_000L
         private val SF_AVG_FPS_REGEX = Regex("""averageFPS\s*=\s*([0-9]+(?:\.[0-9]+)?)""", RegexOption.IGNORE_CASE)
         private val THERMAL_FLOAT_REGEX = Regex("""([0-9]+(?:\.[0-9]+)?)""")
 
@@ -276,12 +313,22 @@ class ThermalRamMonitor(
         }
 
         /**
-         * Parses output from `cmd thermalservice headroom 10` (e.g. "0.42" or "Thermal headroom: 0.42").
+         * Parses output from `cmd thermalservice headroom 10`
+         * (e.g. "0.42", "Thermal headroom: 0.42", or "Headroom (10s): 0.42").
          */
         fun parseThermalHeadroomOutput(rawOutput: String): Float? {
-            val match = THERMAL_FLOAT_REGEX.find(rawOutput.trim()) ?: return null
-            val value = match.groupValues[1].toFloatOrNull() ?: return null
-            return if (!value.isNaN() && value in 0f..5f) value else null
+            for (line in rawOutput.lineSequence()) {
+                val trimmed = line.trim()
+                if (trimmed.isEmpty()) continue
+                val lower = trimmed.lowercase()
+                if ("error" in lower || "exception" in lower) continue
+                val candidate = if (':' in trimmed) trimmed.substringAfterLast(':') else trimmed
+                val value = THERMAL_FLOAT_REGEX.findAll(candidate)
+                    .mapNotNull { it.groupValues[1].toFloatOrNull() }
+                    .lastOrNull { !it.isNaN() && it in 0f..5f }
+                if (value != null) return value
+            }
+            return null
         }
 
         /**

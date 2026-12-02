@@ -62,6 +62,7 @@ class LocalFirewallEngine private constructor(context: Context) {
     private var selectedDirectPort: Int = DIRECT_PROBE_HOSTS.first().second
 
     private val recentRttWindow = ArrayDeque<Double>(RTT_WINDOW_SIZE)
+    private val recentLossWindow = ArrayDeque<Boolean>(LOSS_WINDOW_SIZE)
 
     fun setProbeIntervalMs(intervalMs: Long) {
         probeIntervalMs = intervalMs.coerceIn(300L, 5_000L)
@@ -75,7 +76,10 @@ class LocalFirewallEngine private constructor(context: Context) {
         this.probeIntervalMs = probeIntervalMs.coerceIn(300L, 5_000L)
         droppedPacketsCounter.set(0L)
         droppedBytesCounter.set(0L)
-        synchronized(recentRttWindow) { recentRttWindow.clear() }
+        synchronized(recentRttWindow) {
+            recentRttWindow.clear()
+            recentLossWindow.clear()
+        }
 
         LocalFirewallVpnService.start(
             context = appContext,
@@ -119,7 +123,10 @@ class LocalFirewallEngine private constructor(context: Context) {
     internal fun onServiceStopped() {
         probeJob?.cancel()
         probeJob = null
-        synchronized(recentRttWindow) { recentRttWindow.clear() }
+        synchronized(recentRttWindow) {
+            recentRttWindow.clear()
+            recentLossWindow.clear()
+        }
         _state.value = DirectTelemetrySnapshot(active = false)
     }
 
@@ -167,6 +174,8 @@ class LocalFirewallEngine private constructor(context: Context) {
             val (_, fallbackRtt) = benchmarkDirectRtt()
             if (fallbackRtt < EndpointScanner.UNREACHABLE_RTT_MS) {
                 updateDirectSample(fallbackRtt, failed = false)
+            } else {
+                updateDirectSample(null, failed = true)
             }
             fallbackRtt
         }
@@ -203,7 +212,19 @@ class LocalFirewallEngine private constructor(context: Context) {
     private fun updateDirectSample(rttMs: Double?, failed: Boolean) {
         val jitter: Double
         val currentPing: Double
+        val lossPercent: Double
         synchronized(recentRttWindow) {
+            if (recentLossWindow.size >= LOSS_WINDOW_SIZE) {
+                recentLossWindow.removeFirst()
+            }
+            recentLossWindow.addLast(failed)
+            val failedCount = recentLossWindow.count { it }
+            lossPercent = if (recentLossWindow.isNotEmpty()) {
+                (failedCount.toDouble() / recentLossWindow.size) * 100.0
+            } else {
+                0.0
+            }
+
             if (rttMs != null) {
                 if (recentRttWindow.size >= RTT_WINDOW_SIZE) {
                     recentRttWindow.removeFirst()
@@ -225,7 +246,7 @@ class LocalFirewallEngine private constructor(context: Context) {
             prev.copy(
                 directPingMs = currentPing,
                 directJitterMs = jitter,
-                lossPercent = if (failed) 100.0 else 0.0,
+                lossPercent = lossPercent,
                 probeHost = "DIRECT ($selectedDirectHost)",
                 droppedPackets = droppedPacketsCounter.get(),
                 droppedBytes = droppedBytesCounter.get(),
@@ -236,6 +257,7 @@ class LocalFirewallEngine private constructor(context: Context) {
     companion object {
         private const val DIRECT_TCP_TIMEOUT_MS = 1_200
         private const val RTT_WINDOW_SIZE = 8
+        private const val LOSS_WINDOW_SIZE = 12
 
         /**
          * Regional/anycast non-WARP HTTPS endpoints for lightweight direct TCP handshake RTT.
@@ -244,13 +266,17 @@ class LocalFirewallEngine private constructor(context: Context) {
             "1.1.1.1" to 443,
             "8.8.8.8" to 443,
             "9.9.9.9" to 443,
+            "2606:4700:4700::1111" to 443,
         )
 
         fun probeSingleTcpHandshake(host: String, port: Int, timeoutMs: Int = DIRECT_TCP_TIMEOUT_MS): Double? {
             val socket = Socket()
-            val startNanos = System.nanoTime()
             return try {
-                socket.connect(InetSocketAddress(host, port), timeoutMs)
+                val address = InetSocketAddress(host, port)
+                socket.tcpNoDelay = true
+                runCatching { socket.setSoLinger(true, 0) }
+                val startNanos = System.nanoTime()
+                socket.connect(address, timeoutMs)
                 (System.nanoTime() - startNanos) / 1_000_000.0
             } catch (_: Throwable) {
                 null

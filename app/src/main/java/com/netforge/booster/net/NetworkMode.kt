@@ -43,25 +43,41 @@ object DetourGuard {
         isCustomConf: Boolean = false,
     ): DetourGuardResult {
         if (isCustomConf) {
+            val safeDelta = if (directRttMs.isFinite() && warpRttMs.isFinite()) {
+                warpRttMs - directRttMs
+            } else {
+                0.0
+            }
             return DetourGuardResult(
                 blocked = false,
                 directRttMs = directRttMs,
                 warpRttMs = warpRttMs,
-                deltaMs = (warpRttMs - directRttMs),
+                deltaMs = safeDelta,
                 warningMessage = "",
             )
         }
 
-        val validDirect = directRttMs > 0.0 && directRttMs < EndpointScanner.UNREACHABLE_RTT_MS
-        val validWarp = warpRttMs > 0.0 && warpRttMs < EndpointScanner.UNREACHABLE_RTT_MS
-        val delta = if (validDirect && validWarp) {
+        val validDirect = directRttMs.isFinite() && directRttMs > 0.0 && directRttMs < EndpointScanner.UNREACHABLE_RTT_MS
+        val validWarp = warpRttMs.isFinite() && warpRttMs > 0.0 && warpRttMs < EndpointScanner.UNREACHABLE_RTT_MS
+
+        if (!validWarp) {
+            return DetourGuardResult(
+                blocked = true,
+                directRttMs = directRttMs,
+                warpRttMs = warpRttMs,
+                deltaMs = 0.0,
+                warningMessage = "WARP endpoints are unreachable on this carrier. Use Zero-Detour Firewall or import a local WireGuard .conf.",
+            )
+        }
+
+        val delta = if (validDirect) {
             (warpRttMs - directRttMs).coerceAtLeast(0.0)
         } else {
             0.0
         }
 
-        val exceedsRelative = validDirect && validWarp && warpRttMs > (directRttMs + MAX_WARP_OVERHEAD_MS)
-        val exceedsAbsolute = validWarp && warpRttMs > MAX_ABSOLUTE_WARP_RTT_MS
+        val exceedsRelative = validDirect && warpRttMs > (directRttMs + MAX_WARP_OVERHEAD_MS)
+        val exceedsAbsolute = warpRttMs > MAX_ABSOLUTE_WARP_RTT_MS
 
         if (exceedsRelative || exceedsAbsolute) {
             val deltaDisplay = if (delta >= 1.0) {

@@ -154,6 +154,8 @@ class EndpointScanner(
                 "0.2",
                 "-W",
                 "1",
+                "-w",
+                "3",
                 ip,
             ).redirectErrorStream(true).start()
 

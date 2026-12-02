@@ -194,7 +194,6 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
                     ?: "1.0"
                 val fpsCapRaw = prefs[KEY_FPS_CAP] ?: 0
                 val fpsCap = DeviceTurboController.sanitizeFpsCap(fpsCapRaw)
-                val shizukuGpuEnabled = prefs[KEY_SHIZUKU_GPU_ENABLED] ?: false
                 val angleDriverEnabled = prefs[KEY_ANGLE_DRIVER_ENABLED] ?: false
                 val displayClarityLockEnabled = prefs[KEY_DISPLAY_CLARITY_LOCK_ENABLED] ?: false
                 val radioModeName = prefs[KEY_RADIO_LOCK_MODE] ?: CellularRadioMode.AUTO_DEFAULT.name
@@ -203,6 +202,7 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
                 val hudEnabled = prefs[KEY_FLOATING_HUD_ENABLED] ?: false
                 hudPreferenceEnabled = hudEnabled
                 val mtu = (prefs[KEY_MTU] ?: BoostOptions.DEFAULT_MTU).coerceIn(MIN_MTU, MAX_MTU)
+                val hasCustomManualConf = prefs[KEY_HAS_MANUAL_CONF] ?: false
 
                 container.matchCoordinator.activePowerModeLabel = powerMode.name
                 container.turboManager.setTargetGamePackage(targetPkg)
@@ -211,16 +211,15 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
                     state.copy(
                         networkMode = networkMode,
                         firewallWhitelistPackages = whitelistSet,
+                        hasCustomManualConf = hasCustomManualConf,
                         powerMode = powerMode,
                         targetPackage = targetPkg,
                         targetAppLabel = targetLabel,
                         gpuDownscale = gpuDownscale,
                         fpsCap = fpsCap,
-                        shizukuGpuEnabled = shizukuGpuEnabled,
                         angleDriverEnabled = angleDriverEnabled,
                         displayClarityLockEnabled = displayClarityLockEnabled,
                         radioLockMode = radioMode,
-                        floatingHudEnabled = FloatingHudService.isRunning.value,
                         mtu = mtu,
                     )
                 }
@@ -888,7 +887,11 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
                 val res = container.tunnelManager.selectEndpoint(endpoint)
                 _uiState.update { prev ->
                     prev.copy(
-                        tunnelState = TunnelDisplayState.CONNECTED,
+                        tunnelState = if (container.tunnelManager.telemetry.value.state == Tunnel.State.UP) {
+                            TunnelDisplayState.CONNECTED
+                        } else {
+                            TunnelDisplayState.DISCONNECTED
+                        },
                         statusMessage = res.fold(
                             onSuccess = { ep -> "Switched active route to $ep" },
                             onFailure = { err -> "Route switch failed: ${err.message}" },
@@ -924,6 +927,31 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
             _uiState.update { it.copy(statusMessage = "Connecting to Built-In Wireless ADB...") }
             val msg = container.turboManager.reconnectWirelessAdb()
             _uiState.update { it.copy(statusMessage = msg) }
+        }
+    }
+
+    fun pairWirelessAdbManual(portText: String, code: String) {
+        val port = portText.trim().toIntOrNull()
+        val cleanCode = code.filter { it.isDigit() }
+        if (port == null || port !in 1..65535) {
+            _uiState.update { it.copy(statusMessage = "Invalid Wireless ADB pairing port (enter 1–65535).") }
+            return
+        }
+        if (cleanCode.length != 6) {
+            _uiState.update { it.copy(statusMessage = "Invalid Wireless ADB pairing code (enter 6 digits).") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(statusMessage = "Pairing manually with Wireless ADB on 127.0.0.1:$port...") }
+            val result = container.builtInAdbManager.pairAndConnect("127.0.0.1", port, cleanCode)
+            _uiState.update {
+                it.copy(
+                    statusMessage = result.fold(
+                        onSuccess = { msg -> msg },
+                        onFailure = { err -> "Manual pairing failed: ${err.message}" },
+                    ),
+                )
+            }
         }
     }
 
@@ -970,6 +998,10 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
                     fpsCap = _uiState.value.fpsCap,
                 )
                 _uiState.update { it.copy(statusMessage = res.summary) }
+            } else {
+                _uiState.update {
+                    it.copy(statusMessage = "Render scale ${scale}x saved — applies once Built-In Turbo connects.")
+                }
             }
         }
     }
@@ -986,6 +1018,11 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
                     fpsCap = safeCap,
                 )
                 _uiState.update { it.copy(statusMessage = res.summary) }
+            } else {
+                val capLabel = safeCap?.let { "${it} FPS cap" } ?: "Auto FPS"
+                _uiState.update {
+                    it.copy(statusMessage = "$capLabel saved — applies once Built-In Turbo connects.")
+                }
             }
         }
     }
@@ -1003,6 +1040,16 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
                     enabled = enabled,
                 )
                 _uiState.update { it.copy(statusMessage = res.summary) }
+            } else {
+                _uiState.update {
+                    it.copy(
+                        statusMessage = if (enabled) {
+                            "ANGLE-on-Vulkan enabled — engages on Boost when Built-In Turbo is connected."
+                        } else {
+                            "ANGLE-on-Vulkan disabled."
+                        },
+                    )
+                }
             }
         }
     }
@@ -1020,6 +1067,16 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
                     enabled = enabled,
                 )
                 _uiState.update { it.copy(statusMessage = res.summary) }
+            } else {
+                _uiState.update {
+                    it.copy(
+                        statusMessage = if (enabled) {
+                            "Max-Hz & Zero-Anim Clarity Lock enabled — engages on Boost when Built-In Turbo is connected."
+                        } else {
+                            "Max-Hz & Zero-Anim Clarity Lock disabled."
+                        },
+                    )
+                }
             }
         }
     }
@@ -1188,6 +1245,7 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
             result.fold(
                 onSuccess = { profile ->
                     cachedProfile = profile
+                    container.settingsDataStore.edit { it[KEY_HAS_MANUAL_CONF] = false }
                     _uiState.update {
                         it.copy(
                             hasCustomManualConf = false,
@@ -1211,6 +1269,7 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
             result.fold(
                 onSuccess = { profile ->
                     cachedProfile = profile
+                    container.settingsDataStore.edit { it[KEY_HAS_MANUAL_CONF] = true }
                     _uiState.update {
                         it.copy(
                             hasCustomManualConf = true,
@@ -1246,6 +1305,29 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
 
     fun selectMatchSession(sessionId: Long) {
         _uiState.update { it.copy(selectedSessionId = sessionId) }
+    }
+
+    fun deleteMatchSession(sessionId: Long) {
+        viewModelScope.launch {
+            runCatching {
+                container.database.matchSessionDao().deleteById(sessionId)
+            }
+            _uiState.update { it.copy(statusMessage = "Deleted match session #$sessionId.") }
+        }
+    }
+
+    fun clearAllMatchSessions() {
+        viewModelScope.launch {
+            runCatching {
+                container.database.matchSessionDao().deleteAll()
+            }
+            _uiState.update {
+                it.copy(
+                    selectedSessionId = null,
+                    statusMessage = "Cleared all match history.",
+                )
+            }
+        }
     }
 
     fun refreshSystemStatuses() {
@@ -1350,5 +1432,6 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
         private val KEY_RADIO_LOCK_MODE = stringPreferencesKey("radio_lock_mode")
         private val KEY_FLOATING_HUD_ENABLED = booleanPreferencesKey("floating_hud_enabled")
         private val KEY_MTU = intPreferencesKey("mtu")
+        private val KEY_HAS_MANUAL_CONF = booleanPreferencesKey("has_manual_conf")
     }
 }

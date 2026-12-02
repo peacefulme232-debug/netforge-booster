@@ -24,6 +24,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import java.net.Inet4Address
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Foreground service that discovers Android's loopback Wireless Debugging mDNS
@@ -47,26 +53,31 @@ class AdbPairingService : Service() {
     private var discoveredPairingPort: Int? = null
 
     @Volatile
-    private var pairingDiscoveryActive = false
+    private var discoveredPairingServiceName: String? = null
 
-    @Volatile
-    private var connectDiscoveryActive = false
+    private val pairingDiscoveryActive = AtomicBoolean(false)
+    private val connectDiscoveryActive = AtomicBoolean(false)
+
+    private val resolveQueue = ConcurrentLinkedQueue<Pair<NsdServiceInfo, (String, Int) -> Unit>>()
+    private val resolving = AtomicBoolean(false)
+    private val serviceInfoCallbacks = CopyOnWriteArrayList<Any>()
+    private val serviceInfoExecutor: ExecutorService = Executors.newSingleThreadExecutor()
 
     private val pairingDiscoveryListener = object : NsdManager.DiscoveryListener {
         override fun onStartDiscoveryFailed(serviceType: String?, errorCode: Int) {
-            pairingDiscoveryActive = false
+            pairingDiscoveryActive.set(false)
         }
 
         override fun onStopDiscoveryFailed(serviceType: String?, errorCode: Int) {
-            pairingDiscoveryActive = false
+            pairingDiscoveryActive.set(false)
         }
 
         override fun onDiscoveryStarted(serviceType: String?) {
-            pairingDiscoveryActive = true
+            pairingDiscoveryActive.set(true)
         }
 
         override fun onDiscoveryStopped(serviceType: String?) {
-            pairingDiscoveryActive = false
+            pairingDiscoveryActive.set(false)
         }
 
         override fun onServiceFound(serviceInfo: NsdServiceInfo?) {
@@ -74,6 +85,7 @@ class AdbPairingService : Service() {
             resolveNsdService(info) { host, port ->
                 discoveredPairingHost = host
                 discoveredPairingPort = port
+                discoveredPairingServiceName = info.serviceName
                 adbManager.onPairingServiceStateChanged(
                     active = true,
                     host = host,
@@ -89,25 +101,32 @@ class AdbPairingService : Service() {
         }
 
         override fun onServiceLost(serviceInfo: NsdServiceInfo?) {
-            // Keep last discovered port until replaced or service stops.
+            val lostName = serviceInfo?.serviceName
+            val currentName = discoveredPairingServiceName
+            val lostPort = serviceInfo?.port
+            if (currentName == null || lostName == currentName || (lostPort != null && lostPort == discoveredPairingPort)) {
+                discoveredPairingPort = null
+                discoveredPairingHost = null
+                discoveredPairingServiceName = null
+            }
         }
     }
 
     private val connectDiscoveryListener = object : NsdManager.DiscoveryListener {
         override fun onStartDiscoveryFailed(serviceType: String?, errorCode: Int) {
-            connectDiscoveryActive = false
+            connectDiscoveryActive.set(false)
         }
 
         override fun onStopDiscoveryFailed(serviceType: String?, errorCode: Int) {
-            connectDiscoveryActive = false
+            connectDiscoveryActive.set(false)
         }
 
         override fun onDiscoveryStarted(serviceType: String?) {
-            connectDiscoveryActive = true
+            connectDiscoveryActive.set(true)
         }
 
         override fun onDiscoveryStopped(serviceType: String?) {
-            connectDiscoveryActive = false
+            connectDiscoveryActive.set(false)
         }
 
         override fun onServiceFound(serviceInfo: NsdServiceInfo?) {
@@ -172,6 +191,7 @@ class AdbPairingService : Service() {
 
     override fun onDestroy() {
         stopDiscovery()
+        runCatching { serviceInfoExecutor.shutdownNow() }
         runCatching { serviceScope.cancel() }
         super.onDestroy()
     }
@@ -180,75 +200,158 @@ class AdbPairingService : Service() {
 
     private fun startDiscovery() {
         val nsd = nsdManager ?: return
-        if (!pairingDiscoveryActive) {
+        if (pairingDiscoveryActive.compareAndSet(false, true)) {
             runCatching {
                 nsd.discoverServices(SERVICE_TYPE_PAIRING, NsdManager.PROTOCOL_DNS_SD, pairingDiscoveryListener)
+            }.onFailure {
+                pairingDiscoveryActive.set(false)
             }
         }
-        if (!connectDiscoveryActive) {
+        if (connectDiscoveryActive.compareAndSet(false, true)) {
             runCatching {
                 nsd.discoverServices(SERVICE_TYPE_CONNECT, NsdManager.PROTOCOL_DNS_SD, connectDiscoveryListener)
+            }.onFailure {
+                connectDiscoveryActive.set(false)
             }
         }
     }
 
     private fun stopDiscovery() {
         val nsd = nsdManager ?: return
-        if (pairingDiscoveryActive) {
-            pairingDiscoveryActive = false
+        if (pairingDiscoveryActive.compareAndSet(true, false)) {
             runCatching { nsd.stopServiceDiscovery(pairingDiscoveryListener) }
         }
-        if (connectDiscoveryActive) {
-            connectDiscoveryActive = false
+        if (connectDiscoveryActive.compareAndSet(true, false)) {
             runCatching { nsd.stopServiceDiscovery(connectDiscoveryListener) }
+        }
+        resolveQueue.clear()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val callbacks = serviceInfoCallbacks.toList()
+            serviceInfoCallbacks.clear()
+            for (cb in callbacks) {
+                val typed = cb as? NsdManager.ServiceInfoCallback ?: continue
+                runCatching { nsd.unregisterServiceInfoCallback(typed) }
+            }
         }
     }
 
-    @Suppress("DEPRECATION")
     private fun resolveNsdService(
         serviceInfo: NsdServiceInfo,
         onResolved: (host: String, port: Int) -> Unit,
     ) {
         val nsd = nsdManager ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val callback = object : NsdManager.ServiceInfoCallback {
+                override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
+                    serviceInfoCallbacks.remove(this)
+                }
+
+                override fun onServiceUpdated(info: NsdServiceInfo) {
+                    val port = info.port
+                    val addresses = info.hostAddresses
+                    val host = addresses.firstOrNull { it is Inet4Address }?.hostAddress
+                        ?: addresses.firstOrNull()?.hostAddress
+                        ?: "127.0.0.1"
+                    if (port in 1..65535) {
+                        onResolved(host, port)
+                    }
+                }
+
+                override fun onServiceLost() = Unit
+
+                override fun onServiceInfoCallbackUnregistered() {
+                    serviceInfoCallbacks.remove(this)
+                }
+            }
+            serviceInfoCallbacks.add(callback)
+            runCatching {
+                nsd.registerServiceInfoCallback(serviceInfo, serviceInfoExecutor, callback)
+            }.onFailure {
+                serviceInfoCallbacks.remove(callback)
+            }
+            return
+        }
+
+        resolveQueue.offer(serviceInfo to onResolved)
+        drainLegacyResolveQueue()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun drainLegacyResolveQueue() {
+        val nsd = nsdManager ?: return
+        if (!resolving.compareAndSet(false, true)) return
+        val next = resolveQueue.poll()
+        if (next == null) {
+            resolving.set(false)
+            return
+        }
+        val (serviceInfo, onResolved) = next
         runCatching {
             nsd.resolveService(
                 serviceInfo,
                 object : NsdManager.ResolveListener {
-                    override fun onResolveFailed(info: NsdServiceInfo?, errorCode: Int) = Unit
+                    override fun onResolveFailed(info: NsdServiceInfo?, errorCode: Int) {
+                        resolving.set(false)
+                        drainLegacyResolveQueue()
+                    }
 
                     override fun onServiceResolved(info: NsdServiceInfo?) {
-                        val resolved = info ?: return
-                        val port = resolved.port
-                        val host = resolved.host?.hostAddress ?: "127.0.0.1"
-                        if (port in 1..65535) {
-                            onResolved(host, port)
+                        val resolved = info
+                        if (resolved != null) {
+                            val port = resolved.port
+                            val host = resolved.host?.hostAddress ?: "127.0.0.1"
+                            if (port in 1..65535) {
+                                onResolved(host, port)
+                            }
                         }
+                        resolving.set(false)
+                        drainLegacyResolveQueue()
                     }
                 },
             )
+        }.onFailure {
+            resolving.set(false)
+            drainLegacyResolveQueue()
         }
     }
 
     private fun handleSubmittedPairingCode(rawCode: String) {
-        val port = discoveredPairingPort
+        var port = discoveredPairingPort
         val host = discoveredPairingHost ?: "127.0.0.1"
+        var codeToUse = rawCode.trim()
+
+        if (port == null || port !in 1..65535) {
+            val match = PORT_AND_CODE_REGEX.matchEntire(codeToUse)
+            if (match != null) {
+                val parsedPort = match.groupValues[1].toIntOrNull()
+                if (parsedPort != null && parsedPort in 1..65535) {
+                    port = parsedPort
+                    codeToUse = match.groupValues[2]
+                }
+            }
+        }
+
         if (port == null || port !in 1..65535) {
             updateNotification(
                 title = "Pairing Port Not Detected Yet",
-                text = "Keep Android's 'Pair device with pairing code' dialog open, then retry.",
+                text = "Keep Android's 'Pair device with pairing code' dialog open, or enter '<port> <6-digit-code>' (e.g. 37421 123456).",
                 includeReplyAction = true,
             )
             return
         }
 
+        val resolvedPort = port
         updateNotification(
             title = "Pairing NetForge Turbo...",
-            text = "Authenticating with Wireless Debugging on port $port...",
+            text = "Authenticating with Wireless Debugging on port $resolvedPort...",
             includeReplyAction = false,
         )
 
+        // Stop NSD discovery before pairing so it does not contend with connectTls().
+        stopDiscovery()
+
         serviceScope.launch {
-            val result = adbManager.pairAndConnect(host = host, port = port, pairingCode = rawCode)
+            val result = adbManager.pairAndConnect(host = host, port = resolvedPort, pairingCode = codeToUse)
             result.fold(
                 onSuccess = { msg ->
                     updateNotification(
@@ -256,11 +359,11 @@ class AdbPairingService : Service() {
                         text = msg,
                         includeReplyAction = false,
                     )
-                    stopDiscovery()
                     stopForeground(STOP_FOREGROUND_DETACH)
                     stopSelf()
                 },
                 onFailure = { err ->
+                    startDiscovery()
                     updateNotification(
                         title = "Pairing Failed — Retry",
                         text = err.message ?: "Check the 6-digit code and try again.",
@@ -368,6 +471,8 @@ class AdbPairingService : Service() {
     companion object {
         const val SERVICE_TYPE_PAIRING = "_adb-tls-pairing._tcp."
         const val SERVICE_TYPE_CONNECT = "_adb-tls-connect._tcp."
+
+        private val PORT_AND_CODE_REGEX = Regex("""^\s*(\d{2,5})\s*[\s:/-]\s*(\d{6})\s*$""")
 
         private const val CHANNEL_ID = "netforge_adb_pairing_channel"
         private const val NOTIFICATION_ID = 4204

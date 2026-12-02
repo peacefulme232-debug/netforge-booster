@@ -9,6 +9,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
@@ -119,6 +120,13 @@ class FloatingHudService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val pill = rootPill ?: return
+        val lp = layoutParams ?: return
+        restoreHudPositionForOrientation(pill, lp, isLandscape(newConfig))
+    }
+
     override fun onDestroy() {
         _isRunning.value = false
         runCatching {
@@ -225,23 +233,6 @@ class FloatingHudService : Service() {
         }
         layoutParams = params
 
-        // Restore saved (x, y) position from DataStore asynchronously
-        serviceScope.launch {
-            runCatching {
-                val prefs = container.settingsDataStore.data.first()
-                val savedX = prefs[KEY_HUD_POS_X]
-                val savedY = prefs[KEY_HUD_POS_Y]
-                if (savedX != null && savedY != null) {
-                    val clamped = clampPosition(savedX, savedY, pill.width, pill.height)
-                    params.x = clamped.first
-                    params.y = clamped.second
-                    if (pill.isAttachedToWindow) {
-                        windowManager.updateViewLayout(pill, params)
-                    }
-                }
-            }
-        }
-
         val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
         var initialX = 0
         var initialY = 0
@@ -297,8 +288,39 @@ class FloatingHudService : Service() {
         runCatching {
             windowManager.addView(pill, params)
             rootPill = pill
+            restoreHudPositionForOrientation(pill, params, isLandscape())
         }.onFailure {
             stopSelf()
+        }
+    }
+
+    private fun isLandscape(config: Configuration = resources.configuration): Boolean {
+        return config.orientation == Configuration.ORIENTATION_LANDSCAPE
+    }
+
+    private fun restoreHudPositionForOrientation(
+        pill: View,
+        lp: WindowManager.LayoutParams,
+        landscape: Boolean,
+    ) {
+        serviceScope.launch {
+            runCatching {
+                val prefs = container.settingsDataStore.data.first()
+                val savedX = if (landscape) prefs[KEY_HUD_POS_X_LAND] else prefs[KEY_HUD_POS_X]
+                val savedY = if (landscape) prefs[KEY_HUD_POS_Y_LAND] else prefs[KEY_HUD_POS_Y]
+                pill.post {
+                    runCatching {
+                        val targetX = savedX ?: lp.x
+                        val targetY = savedY ?: lp.y
+                        val (clampedX, clampedY) = clampPosition(targetX, targetY, pill.width, pill.height)
+                        lp.x = clampedX
+                        lp.y = clampedY
+                        if (pill.isAttachedToWindow) {
+                            windowManager.updateViewLayout(pill, lp)
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -320,11 +342,17 @@ class FloatingHudService : Service() {
     }
 
     private fun persistHudPosition(x: Int, y: Int) {
+        val landscape = isLandscape()
         serviceScope.launch(Dispatchers.IO) {
             runCatching {
                 container.settingsDataStore.edit { prefs ->
-                    prefs[KEY_HUD_POS_X] = x
-                    prefs[KEY_HUD_POS_Y] = y
+                    if (landscape) {
+                        prefs[KEY_HUD_POS_X_LAND] = x
+                        prefs[KEY_HUD_POS_Y_LAND] = y
+                    } else {
+                        prefs[KEY_HUD_POS_X] = x
+                        prefs[KEY_HUD_POS_Y] = y
+                    }
                 }
             }
         }
@@ -504,6 +532,8 @@ class FloatingHudService : Service() {
 
         private val KEY_HUD_POS_X = intPreferencesKey("hud_pos_x")
         private val KEY_HUD_POS_Y = intPreferencesKey("hud_pos_y")
+        private val KEY_HUD_POS_X_LAND = intPreferencesKey("hud_pos_x_land")
+        private val KEY_HUD_POS_Y_LAND = intPreferencesKey("hud_pos_y_land")
 
         private val COLOR_PILL_BG = Color.parseColor("#E80B1018")
         private val COLOR_NEON_CYAN = Color.parseColor("#00F0FF")

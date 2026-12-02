@@ -42,6 +42,8 @@ class LocalFirewallVpnService : VpnService() {
     private val exceptionHandler = CoroutineExceptionHandler { _, _ -> }
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
 
+    private val tunLock = Any()
+
     @Volatile
     private var tunInterface: ParcelFileDescriptor? = null
 
@@ -54,17 +56,34 @@ class LocalFirewallVpnService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
+        if (intent == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        if (intent.action == ACTION_STOP_FROM_NOTIFICATION) {
+            intentionalStop = true
+            teardownFirewall()
+            runCatching {
+                (application as? NetForgeApp)?.container?.launchFullBoostCleanup(stopControlService = true)
+            }
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        if (intent.action == ACTION_STOP) {
+            intentionalStop = true
             teardownFirewall()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
         }
 
-        val targetPackage = intent?.getStringExtra(EXTRA_TARGET_PACKAGE)
+        val targetPackage = intent.getStringExtra(EXTRA_TARGET_PACKAGE)
             ?.takeIf { it.isNotBlank() }
             ?: BoostOptions.DEFAULT_GAME_PACKAGE
-        val whitelistPackages = intent?.getStringArrayListExtra(EXTRA_WHITELIST_PACKAGES)
+        val whitelistPackages = intent.getStringArrayListExtra(EXTRA_WHITELIST_PACKAGES)
             .orEmpty()
             .filter { it.isNotBlank() }
 
@@ -88,13 +107,17 @@ class LocalFirewallVpnService : VpnService() {
             return START_NOT_STICKY
         }
 
-        return START_STICKY
+        return START_REDELIVER_INTENT
     }
 
     override fun onRevoke() {
         teardownFirewall()
-        runCatching {
-            (application as? NetForgeApp)?.container?.launchFullBoostCleanup(stopControlService = true)
+        val shouldCleanup = !intentionalStop &&
+            (application as? NetForgeApp)?.container?.tunnelManager?.activeNetworkMode == NetworkMode.ZERO_DETOUR_FIREWALL
+        if (shouldCleanup) {
+            runCatching {
+                (application as? NetForgeApp)?.container?.launchFullBoostCleanup(stopControlService = true)
+            }
         }
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -102,7 +125,11 @@ class LocalFirewallVpnService : VpnService() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
+        intentionalStop = true
         teardownFirewall()
+        runCatching {
+            (application as? NetForgeApp)?.container?.launchFullBoostCleanup(stopControlService = true)
+        }
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
         super.onTaskRemoved(rootIntent)
@@ -117,15 +144,24 @@ class LocalFirewallVpnService : VpnService() {
     private fun establishLocalFirewall(
         targetPackage: String,
         whitelistPackages: List<String>,
-    ): Boolean {
+    ): Boolean = synchronized(tunLock) {
+        intentionalStop = false
         teardownFirewall(notifyEngine = false)
 
-        return try {
+        try {
             val builder = Builder()
                 .setSession("NetForge Zero-Detour Firewall")
                 .addAddress(TUN_ADDRESS, TUN_PREFIX_LENGTH)
                 .addRoute("0.0.0.0", 0)
                 .setMtu(TUN_MTU)
+
+            runCatching {
+                builder.addAddress(TUN_ADDRESS_V6, TUN_PREFIX_LENGTH_V6)
+                builder.addRoute("::", 0)
+            }
+            runCatching {
+                builder.addDnsServer(TUN_SINKHOLE_DNS)
+            }
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 builder.setMetered(false)
@@ -181,12 +217,12 @@ class LocalFirewallVpnService : VpnService() {
         }
     }
 
-    private fun teardownFirewall(notifyEngine: Boolean = true) {
-        drainJob?.cancel()
-        drainJob = null
+    private fun teardownFirewall(notifyEngine: Boolean = true) = synchronized(tunLock) {
         val fd = tunInterface
         tunInterface = null
         runCatching { fd?.close() }
+        drainJob?.cancel()
+        drainJob = null
         if (notifyEngine) {
             LocalFirewallEngine.getInstance(applicationContext).onServiceStopped()
         }
@@ -217,7 +253,7 @@ class LocalFirewallVpnService : VpnService() {
         )
 
         val stopIntent = Intent(this, LocalFirewallVpnService::class.java).apply {
-            action = ACTION_STOP
+            action = ACTION_STOP_FROM_NOTIFICATION
         }
         val stopPendingIntent = PendingIntent.getService(
             this,
@@ -241,6 +277,9 @@ class LocalFirewallVpnService : VpnService() {
     companion object {
         const val TUN_ADDRESS = "10.215.173.1"
         const val TUN_PREFIX_LENGTH = 32
+        const val TUN_ADDRESS_V6 = "fd00:215:173::1"
+        const val TUN_PREFIX_LENGTH_V6 = 128
+        const val TUN_SINKHOLE_DNS = "10.215.173.2"
         const val TUN_MTU = 1500
         private const val DRAIN_BUFFER_SIZE = 32_767
 
@@ -249,8 +288,12 @@ class LocalFirewallVpnService : VpnService() {
 
         const val ACTION_START = "com.netforge.booster.firewall.ACTION_START"
         const val ACTION_STOP = "com.netforge.booster.firewall.ACTION_STOP"
+        const val ACTION_STOP_FROM_NOTIFICATION = "com.netforge.booster.firewall.ACTION_STOP_FROM_NOTIFICATION"
         const val EXTRA_TARGET_PACKAGE = "extra_target_package"
         const val EXTRA_WHITELIST_PACKAGES = "extra_whitelist_packages"
+
+        @Volatile
+        var intentionalStop: Boolean = false
 
         fun prepare(context: Context): Intent? = VpnService.prepare(context)
 
@@ -268,10 +311,8 @@ class LocalFirewallVpnService : VpnService() {
         }
 
         fun stop(context: Context) {
-            val intent = Intent(context, LocalFirewallVpnService::class.java).apply {
-                action = ACTION_STOP
-            }
-            runCatching { context.startService(intent) }
+            intentionalStop = true
+            runCatching { context.stopService(Intent(context, LocalFirewallVpnService::class.java)) }
         }
     }
 }

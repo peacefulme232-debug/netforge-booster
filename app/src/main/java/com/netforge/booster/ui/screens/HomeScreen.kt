@@ -196,6 +196,9 @@ fun HomeScreen(
         // 5. 4-Metric Monospace Telemetry Grid (FPS, PING, JITTER + sparkline, TEMP + gauge)
         TelemetryTriRow(uiState = uiState)
 
+        // 5a. Pre-Match Readiness Grade (S/A/B/C) + Network Quality Badge
+        PreMatchReadinessStrip(uiState = uiState)
+
         // 5b. Subtle live status chips when ANGLE Vulkan, Max-Hz Lock, Fixed Perf, or Thermal Guard 0.85x is engaged
         if (uiState.angleDriverActive || uiState.displayClarityLockActive || uiState.thermalGuardTriggered || uiState.fixedPerformanceActive) {
             Row(
@@ -311,6 +314,9 @@ private fun CommandDeckHeader(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Row(
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -336,6 +342,9 @@ private fun CommandDeckHeader(
                     fontSize = 20.sp,
                     fontWeight = FontWeight.ExtraBold,
                     letterSpacing = 1.sp,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
                 )
                 Text(
                     text = "V2 COMMAND DECK • $matchPhaseLabel",
@@ -343,6 +352,9 @@ private fun CommandDeckHeader(
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
                     letterSpacing = 0.8.sp,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
@@ -842,6 +854,7 @@ private fun ReactorHeroSection(
                         containerColor = NeonEmerald,
                         contentColor = ObsidianBackground,
                     ),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.RocketLaunch,
@@ -854,6 +867,9 @@ private fun ReactorHeroSection(
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
                         fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
 
@@ -865,6 +881,7 @@ private fun ReactorHeroSection(
                         containerColor = if (isZeroDetour) NeonCyan else NeonCrimson,
                         contentColor = if (isZeroDetour) ObsidianBackground else Color.White,
                     ),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                 ) {
                     Icon(
                         imageVector = if (isZeroDetour) Icons.Rounded.Bolt else Icons.Rounded.SwapHoriz,
@@ -877,6 +894,9 @@ private fun ReactorHeroSection(
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
                         fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
@@ -931,6 +951,9 @@ private fun TelemetryTriRow(uiState: NetForgeUiState) {
                         fontSize = 19.sp,
                         fontWeight = FontWeight.ExtraBold,
                         fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
                     )
                     Text(
                         text = if (uiState.networkMode == NetworkMode.ZERO_DETOUR_FIREWALL) {
@@ -942,6 +965,8 @@ private fun TelemetryTriRow(uiState: NetForgeUiState) {
                         fontSize = 9.sp,
                         fontFamily = FontFamily.Monospace,
                         maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
@@ -963,6 +988,7 @@ private fun TelemetryTriRow(uiState: NetForgeUiState) {
                         fontSize = 9.sp,
                         fontFamily = FontFamily.Monospace,
                         letterSpacing = 0.6.sp,
+                        maxLines = 1,
                     )
                     Text(
                         text = if (uiState.pingMs > 0.0) {
@@ -974,6 +1000,9 @@ private fun TelemetryTriRow(uiState: NetForgeUiState) {
                         fontSize = 18.sp,
                         fontWeight = FontWeight.ExtraBold,
                         fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
                     )
                     JitterSparkline(
                         points = uiState.jitterHistory,
@@ -1004,6 +1033,7 @@ private fun TelemetryTriRow(uiState: NetForgeUiState) {
                         fontSize = 9.sp,
                         fontFamily = FontFamily.Monospace,
                         letterSpacing = 0.6.sp,
+                        maxLines = 1,
                     )
                     Text(
                         text = if (tempC > 0f) String.format(Locale.US, "%.1f°C", tempC) else "--",
@@ -1011,6 +1041,9 @@ private fun TelemetryTriRow(uiState: NetForgeUiState) {
                         fontSize = 18.sp,
                         fontWeight = FontWeight.ExtraBold,
                         fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
                     )
                     val gaugeProgress = ((tempC - 25f) / 25f).coerceIn(0.05f, 1f)
                     LinearProgressIndicator(
@@ -1049,6 +1082,8 @@ private fun TelemetryTriRow(uiState: NetForgeUiState) {
                         color = TextSecondary,
                         fontSize = 10.sp,
                         fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        softWrap = false,
                     )
                     Text(
                         text = if (liveFps != null && liveFps > 0) "${liveFps}fps" else "--fps",
@@ -1056,6 +1091,9 @@ private fun TelemetryTriRow(uiState: NetForgeUiState) {
                         fontSize = 14.sp,
                         fontWeight = FontWeight.ExtraBold,
                         fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
 
@@ -1069,6 +1107,132 @@ private fun TelemetryTriRow(uiState: NetForgeUiState) {
                     color = TextSecondary,
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PreMatchReadinessStrip(uiState: NetForgeUiState) {
+    val tempC = uiState.deviceHealth.batteryTempC
+    val pingMs = uiState.pingMs
+    val jitterMs = uiState.jitterMs
+    val totalRamMb = uiState.deviceHealth.totalRamMb
+    val freeRamPct = if (totalRamMb > 0L) (100 - uiState.deviceHealth.ramUsedPercent).coerceIn(0, 100) else 50
+
+    var score = 100
+    if (tempC >= 41.0f) score -= 30 else if (tempC >= 38.5f) score -= 12
+    if (pingMs > 0.0) {
+        if (pingMs > 140.0) score -= 30 else if (pingMs > 90.0) score -= 15 else if (pingMs > 55.0) score -= 5
+        if (jitterMs >= 18.0) score -= 25 else if (jitterMs >= 10.0) score -= 15 else if (jitterMs >= 5.0) score -= 5
+    }
+    if (totalRamMb > 0L) {
+        if (freeRamPct < 15) score -= 20 else if (freeRamPct < 25) score -= 10
+    }
+    if (!uiState.isBatteryUnrestricted) score -= 10
+    if (!uiState.shellState.isConnected) score -= 8
+    val finalScore = score.coerceIn(0, 100)
+
+    val (grade, gradeColor, verdict) = when {
+        finalScore >= 90 -> Triple("S", NeonEmerald, "GO • TOURNAMENT READY")
+        finalScore >= 75 -> Triple("A", NeonCyan, "GO • MATCH READY")
+        finalScore >= 55 -> Triple("B", NeonAmber, "CAUTION • MINOR DRAG")
+        else -> Triple("C", NeonCrimson, "HOLD • OPTIMIZE FIRST")
+    }
+
+    val (netQualityLabel, netQualityColor) = when {
+        pingMs <= 0.0 -> "STANDBY" to TextSecondary
+        pingMs <= 55.0 && jitterMs < 5.0 -> "EXCELLENT" to NeonEmerald
+        pingMs <= 95.0 && jitterMs < 10.0 -> "STABLE" to NeonCyan
+        pingMs <= 150.0 && jitterMs < 20.0 -> "SPIKY" to NeonAmber
+        else -> "DEGRADED" to NeonCrimson
+    }
+
+    val hintText = when {
+        tempC >= 41.0f -> String.format(Locale.US, "Thermal %.1f°C — cool down or enable GPU Relief", tempC)
+        pingMs > 140.0 || jitterMs >= 18.0 -> String.format(Locale.US, "Net %.0fms / %.1fj — lock LTE or refresh route", pingMs, jitterMs)
+        totalRamMb > 0L && freeRamPct < 15 -> "Low RAM (${uiState.deviceHealth.availableRamMb}MB) — tap Purge RAM"
+        !uiState.isBatteryUnrestricted -> "Unrestrict battery to prevent mid-match kills"
+        !uiState.shellState.isConnected -> "Pair Wireless ADB to unlock FPS & GPU Turbo"
+        else -> "Thermals, RAM & route are locked for ranked play"
+    }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = ObsidianCard,
+        border = BorderStroke(1.dp, gradeColor.copy(alpha = 0.45f)),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .background(gradeColor.copy(alpha = 0.16f))
+                    .border(1.5.dp, gradeColor, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = grade,
+                    color = gradeColor,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = verdict,
+                    color = gradeColor,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    fontFamily = FontFamily.Monospace,
+                    letterSpacing = 0.6.sp,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = hintText,
+                    color = TextSecondary,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = netQualityColor.copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, netQualityColor.copy(alpha = 0.5f)),
+            ) {
+                Text(
+                    text = netQualityLabel,
+                    color = netQualityColor,
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                 )
             }
         }
@@ -1180,6 +1344,7 @@ private fun ActiveRouteCard(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp),
                     border = BorderStroke(1.dp, NeonEmerald.copy(alpha = 0.65f)),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Bolt,
@@ -1194,6 +1359,9 @@ private fun ActiveRouteCard(
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             } else {
@@ -1202,6 +1370,7 @@ private fun ActiveRouteCard(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp),
                     border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.65f)),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Radar,
@@ -1216,6 +1385,9 @@ private fun ActiveRouteCard(
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
                         fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }

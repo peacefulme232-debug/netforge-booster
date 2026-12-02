@@ -170,13 +170,13 @@ class DeviceTurboController(
                 val primaryRes = shell.execute(primaryCmd, timeoutSec = 8)
 
                 // If Android 14+ primary fails on an OEM ROM, fall back to device_config overlay
-                val finalRes = if (primaryRes.success) {
-                    primaryRes
+                val (finalRes, executedCmd) = if (primaryRes.success) {
+                    primaryRes to primaryCmd
                 } else if (apiLevel >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     val fallbackCmd = buildRenderScaleCommandForApi(pkg, scale, safeFpsCap, Build.VERSION_CODES.TIRAMISU)
-                    shell.execute(fallbackCmd, timeoutSec = 8)
+                    shell.execute(fallbackCmd, timeoutSec = 8) to fallbackCmd
                 } else {
-                    primaryRes
+                    primaryRes to primaryCmd
                 }
 
                 if (finalRes.success) {
@@ -202,7 +202,7 @@ class DeviceTurboController(
                     TurboOperationResult(
                         success = true,
                         summary = "Render scale ${scale}x$fpsLabel engaged for $pkg$verifiedSuffix",
-                        appliedSteps = listOf(primaryCmd),
+                        appliedSteps = listOf(executedCmd),
                     )
                 } else {
                     TurboOperationResult(
@@ -466,13 +466,18 @@ class DeviceTurboController(
             }
 
             val steps = mutableListOf<String>()
+            var allRestored = true
 
             // 1. Restore fixed performance mode if enabled
             if ((backup?.fixedPerfApplied == true || _graphicsState.value.fixedPerformanceActive) &&
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
             ) {
                 val res = shell.execute("cmd power set-fixed-performance-mode-enabled false", timeoutSec = 6)
-                if (res.success) steps += "Fixed performance mode off"
+                if (res.success) {
+                    steps += "Fixed performance mode off"
+                } else if (!shell.isConnected()) {
+                    allRestored = false
+                }
             }
 
             // 2. Restore render scale & Game Mode standard if a target game package was recorded
@@ -482,7 +487,11 @@ class DeviceTurboController(
                     buildRenderScaleResetCommandForApi(gamePkg, Build.VERSION.SDK_INT),
                     timeoutSec = 8,
                 )
-                if (res.success) steps += "Render scale & Game Mode reset ($gamePkg)"
+                if (res.success) {
+                    steps += "Render scale & Game Mode reset ($gamePkg)"
+                } else if (!shell.isConnected()) {
+                    allRestored = false
+                }
             }
 
             // 3. Restore ANGLE driver selection keys
@@ -492,7 +501,11 @@ class DeviceTurboController(
                     origValues = backup?.angleGlDriverSelectionValues,
                 )
                 val res = shell.execute(cmd, timeoutSec = 8)
-                if (res.success) steps += "ANGLE driver restored"
+                if (res.success) {
+                    steps += "ANGLE driver restored"
+                } else if (!shell.isConnected()) {
+                    allRestored = false
+                }
             }
 
             // 4. Restore animation scales & refresh-rate keys
@@ -503,23 +516,65 @@ class DeviceTurboController(
                     animatorScale = backup?.animatorDurationScale,
                 )
                 val animRes = shell.execute(animCmd, timeoutSec = 8)
-                if (animRes.success) steps += "Animation scales restored"
+                if (animRes.success) {
+                    steps += "Animation scales restored"
+                } else if (!shell.isConnected()) {
+                    allRestored = false
+                }
 
                 val hzCmd = buildRefreshRateRestoreCommand(
                     minHz = backup?.minRefreshRate,
                     peakHz = backup?.peakRefreshRate,
                 )
                 val hzRes = shell.execute(hzCmd, timeoutSec = 8)
-                if (hzRes.success) steps += "Refresh rate keys restored"
+                if (hzRes.success) {
+                    steps += "Refresh rate keys restored"
+                } else if (!shell.isConnected()) {
+                    allRestored = false
+                }
             }
 
-            // 5. Restore any restricted background packages recorded in backup
-            val restricted = backup?.restrictedPackages.orEmpty().filter { isValidPackage(it) }
+            // 5. Restore the union of restricted packages from backup and BackgroundLockdownController
+            val backupRestricted = backup?.restrictedPackages.orEmpty().filter { isValidPackage(it) }
+            val controllerLocked = backgroundLockdownController?.getLockedPackages().orEmpty()
+                .filter { isValidPackage(it) }
+            val unionRestricted = (backupRestricted + controllerLocked).distinct().sorted()
+
             if (backgroundLockdownController != null && backgroundLockdownController.isActive()) {
                 val lockRes = backgroundLockdownController.restoreLockdown()
-                if (lockRes.success) steps += "Background standby restored"
-            } else if (restricted.isNotEmpty()) {
-                for (chunk in restricted.chunked(8)) {
+                if (lockRes.success) {
+                    steps += "Background standby restored"
+                } else {
+                    allRestored = false
+                }
+                val extraFromBackup = backupRestricted.filterNot { it in controllerLocked }
+                if (extraFromBackup.isNotEmpty()) {
+                    var extraOk = true
+                    for (chunk in extraFromBackup.chunked(8)) {
+                        val script = buildString {
+                            for (pkg in chunk) {
+                                append("cmd appops set ").append(pkg).append(" RUN_IN_BACKGROUND allow >/dev/null 2>&1; ")
+                                append("cmd appops set ").append(pkg).append(" RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1; ")
+                                append("am set-standby-bucket ").append(pkg).append(" active >/dev/null 2>&1; ")
+                            }
+                            append("echo RESTORED")
+                        }
+                        val chunkRes = shell.execute(script, timeoutSec = 10)
+                        if (!chunkRes.success && !chunkRes.output.contains("RESTORED")) {
+                            extraOk = false
+                            if (!shell.isConnected()) {
+                                allRestored = false
+                                break
+                            }
+                        }
+                    }
+                    if (extraOk) {
+                        steps += "Restored ${extraFromBackup.size} extra backup standby packages"
+                    }
+                }
+            } else if (unionRestricted.isNotEmpty()) {
+                var chunksOk = true
+                for (chunk in unionRestricted.chunked(8)) {
                     val script = buildString {
                         for (pkg in chunk) {
                             append("cmd appops set ").append(pkg).append(" RUN_IN_BACKGROUND allow >/dev/null 2>&1; ")
@@ -528,29 +583,42 @@ class DeviceTurboController(
                         }
                         append("echo RESTORED")
                     }
-                    shell.execute(script, timeoutSec = 10)
+                    val chunkRes = shell.execute(script, timeoutSec = 10)
+                    if (!chunkRes.success && !chunkRes.output.contains("RESTORED")) {
+                        chunksOk = false
+                        if (!shell.isConnected()) {
+                            allRestored = false
+                            break
+                        }
+                    }
                 }
-                steps += "Restored ${restricted.size} standby packages"
+                if (chunksOk) {
+                    steps += "Restored ${unionRestricted.size} standby packages"
+                }
             }
 
-            _graphicsState.update {
-                it.copy(
-                    activeRenderScale = "1.0",
-                    activeFpsCap = null,
-                    verifiedGameModeReadback = null,
-                    angleDriverActive = false,
-                    displayClarityActive = false,
-                    fixedPerformanceActive = false,
-                )
+            if (allRestored && shell.isConnected()) {
+                _graphicsState.update {
+                    it.copy(
+                        activeRenderScale = "1.0",
+                        activeFpsCap = null,
+                        verifiedGameModeReadback = null,
+                        angleDriverActive = false,
+                        displayClarityActive = false,
+                        fixedPerformanceActive = false,
+                    )
+                }
+                deleteBackupLocked()
+            } else {
+                allRestored = false
             }
-            deleteBackupLocked()
 
             TurboOperationResult(
-                success = true,
-                summary = if (steps.isNotEmpty()) {
-                    "Restored: ${steps.joinToString(" • ")}"
-                } else {
-                    "Turbo graphics state cleared."
+                success = allRestored,
+                summary = when {
+                    !allRestored -> "Partial restore — shell disconnected; backup preserved for startup recovery."
+                    steps.isNotEmpty() -> "Restored: ${steps.joinToString(" • ")}"
+                    else -> "Turbo graphics state cleared."
                 },
                 appliedSteps = steps,
             )
@@ -697,7 +765,7 @@ class DeviceTurboController(
 
         /**
          * Builds the verified Android 12–15 non-root render scaling & Game Mode command:
-         * - API 34+ (Android 14/15): `cmd game set --downscale <scale> [--fps <60|90|120>] <pkg> && cmd game mode performance <pkg>`
+         * - API 34+ (Android 14/15): `cmd game set --mode performance --downscale <scale> [--fps <60|90|120>] <pkg> && cmd game mode performance <pkg>`
          * - API 33 (Android 13): `device_config put game_overlay <pkg> mode=2,downscaleFactor=<scale>[,fps=<cap>] && cmd game mode performance <pkg>`
          * - API 31-32 (Android 12): `cmd game downscale <scale> <pkg>`
          */
@@ -715,7 +783,7 @@ class DeviceTurboController(
                 apiLevel >= 34 -> {
                     val fpsPart = if (safeFps != null) " --fps $safeFps" else ""
                     val scaleArg = if (scale == "1.0") "disable" else scale
-                    "cmd game set --downscale $scaleArg$fpsPart $pkg && cmd game mode performance $pkg"
+                    "cmd game set --mode performance --downscale $scaleArg$fpsPart $pkg && cmd game mode performance $pkg"
                 }
                 apiLevel == 33 -> {
                     val fpsPart = if (safeFps != null) ",fps=$safeFps" else ""
@@ -734,7 +802,7 @@ class DeviceTurboController(
         ): String {
             require(isValidPackage(pkg)) { "Invalid package: $pkg" }
             return when {
-                apiLevel >= 34 -> "cmd game set --downscale disable $pkg ; cmd game reset $pkg ; cmd game mode standard $pkg"
+                apiLevel >= 34 -> "cmd game reset $pkg ; device_config delete game_overlay $pkg ; cmd game mode standard $pkg"
                 apiLevel == 33 -> "device_config delete game_overlay $pkg ; cmd game mode standard $pkg"
                 else -> "cmd game downscale disable $pkg ; cmd game mode standard $pkg"
             }

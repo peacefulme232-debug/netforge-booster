@@ -42,7 +42,12 @@ class MatchIntelligenceCoordinator private constructor(context: Context) {
     var activePowerModeLabel: String = "SMART_COMBAT"
 
     val detector = MatchHeartbeatDetector(
+        appContext = appContext,
         tunnelManager = tunnelManager,
+        targetPackageProvider = {
+            tunnelManager.currentActiveOptions().targetPackages.firstOrNull()
+                ?: BoostOptions.DEFAULT_GAME_PACKAGE
+        },
         onMatchStarted = {
             if (!blackBoxRecorder.isRecording()) {
                 val t = tunnelManager.telemetry.value

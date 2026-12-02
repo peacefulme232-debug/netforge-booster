@@ -30,6 +30,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.netforge.booster.net.NetworkMode
@@ -70,12 +71,15 @@ fun NetForgeRootScreen(
     onDismissBatteryBanner: () -> Unit,
     onAnalyzeNow: () -> Unit,
     onSelectSession: (Long) -> Unit,
+    onDeleteSession: (Long) -> Unit,
+    onClearAllSessions: () -> Unit,
     onLoadApps: suspend () -> List<InstalledAppInfo>,
     onSaveAndTestAi: (String, String) -> Unit,
     onSelectTargetGame: (String, String) -> Unit,
     onToggleFirewallWhitelist: (String) -> Unit,
     onStartWirelessAdbPairing: () -> Unit,
     onReconnectWirelessAdb: () -> Unit,
+    onPairWirelessAdbManual: (String, String) -> Unit,
     onRequestShizukuPermission: () -> Unit,
     onSelectGpuDownscale: (String) -> Unit,
     onSelectFpsCap: (Int?) -> Unit,
@@ -128,6 +132,8 @@ fun NetForgeRootScreen(
                 contentPadding = innerPadding,
                 onAnalyzeNow = onAnalyzeNow,
                 onSelectSession = onSelectSession,
+                onDeleteSession = onDeleteSession,
+                onClearAllSessions = onClearAllSessions,
             )
 
             NetForgeTab.SETTINGS -> SettingsScreen(
@@ -139,6 +145,7 @@ fun NetForgeRootScreen(
                 onToggleFirewallWhitelist = onToggleFirewallWhitelist,
                 onStartWirelessAdbPairing = onStartWirelessAdbPairing,
                 onReconnectWirelessAdb = onReconnectWirelessAdb,
+                onPairWirelessAdbManual = onPairWirelessAdbManual,
                 onRequestShizukuPermission = onRequestShizukuPermission,
                 onSelectGpuDownscale = onSelectGpuDownscale,
                 onSelectFpsCap = onSelectFpsCap,
@@ -209,6 +216,9 @@ private fun FloatingGlassBottomBar(
                                 fontSize = 11.sp,
                                 fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
                                 fontFamily = FontFamily.Monospace,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }

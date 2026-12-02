@@ -94,6 +94,9 @@ class NetForgeControlService : Service() {
     private var networkCallbackRegistered = false
     private var debounceHealJob: Job? = null
 
+    @Volatile
+    private var stoppedCleanly = false
+
     private val physicalNetworkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             val caps = runCatching { connectivityManager?.getNetworkCapabilities(network) }.getOrNull()
@@ -117,8 +120,24 @@ class NetForgeControlService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        if (intent == null) {
+            if (!tunnelManager.isBoostActive()) {
+                stoppedCleanly = true
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
+            return START_NOT_STICKY
+        }
+
+        when (intent.action) {
             ACTION_STOP -> {
+                stoppedCleanly = true
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_STOP_FROM_NOTIFICATION -> {
+                stoppedCleanly = true
                 runFullCleanup()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
@@ -136,7 +155,8 @@ class NetForgeControlService : Service() {
                 nm.notify(NOTIFICATION_ID, notification)
             }
             else -> {
-                val endpoint = intent?.getStringExtra(EXTRA_ENDPOINT).orEmpty()
+                stoppedCleanly = false
+                val endpoint = intent.getStringExtra(EXTRA_ENDPOINT).orEmpty()
                 val notification = buildNotification(endpoint)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     startForeground(
@@ -149,11 +169,12 @@ class NetForgeControlService : Service() {
                 }
             }
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         runCatching {
+            stoppedCleanly = true
             runFullCleanup()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
@@ -164,7 +185,9 @@ class NetForgeControlService : Service() {
     override fun onDestroy() {
         runCatching { unregisterAntiLoopNetworkCallback() }
         runCatching { debounceHealJob?.cancel() }
-        runCatching { runFullCleanup() }
+        if (!stoppedCleanly) {
+            runCatching { runFullCleanup() }
+        }
         runCatching { serviceScope.cancel() }
         super.onDestroy()
     }
@@ -194,6 +217,10 @@ class NetForgeControlService : Service() {
     }
 
     private fun handleNetworkCapabilities(network: Network, caps: NetworkCapabilities) {
+        val activeNetwork = connectivityManager?.activeNetwork
+        if (activeNetwork != null && network != activeNetwork) {
+            return
+        }
         val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
         val isNotVpn = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
         val isValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
@@ -261,6 +288,26 @@ class NetForgeControlService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
+        val panicIntent = Intent(this, NetForgeControlService::class.java).apply {
+            action = ACTION_PANIC_REROUTE
+        }
+        val panicPendingIntent = PendingIntent.getService(
+            this,
+            1,
+            panicIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val stopIntent = Intent(this, NetForgeControlService::class.java).apply {
+            action = ACTION_STOP_FROM_NOTIFICATION
+        }
+        val stopPendingIntent = PendingIntent.getService(
+            this,
+            2,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
         val contentText = if (activeEndpoint.isNotBlank()) {
             "Split-tunnel active • $activeEndpoint"
         } else {
@@ -274,6 +321,8 @@ class NetForgeControlService : Service() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(contentPendingIntent)
+            .addAction(0, "Panic Swap", panicPendingIntent)
+            .addAction(0, "Stop Boost", stopPendingIntent)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .build()
     }
@@ -285,6 +334,7 @@ class NetForgeControlService : Service() {
 
         const val ACTION_START = "com.netforge.booster.action.START"
         const val ACTION_STOP = "com.netforge.booster.action.STOP"
+        const val ACTION_STOP_FROM_NOTIFICATION = "com.netforge.booster.action.STOP_FROM_NOTIFICATION"
         const val ACTION_UPDATE_STATUS = "com.netforge.booster.action.UPDATE_STATUS"
         const val ACTION_PANIC_REROUTE = "com.netforge.booster.action.PANIC_REROUTE"
         const val EXTRA_ENDPOINT = "extra_endpoint"

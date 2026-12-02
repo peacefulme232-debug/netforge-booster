@@ -191,9 +191,11 @@ class NetForgeTunnelManager private constructor(
     private fun observeLocalFirewallTelemetry() {
         firewallTelemetryJob?.cancel()
         firewallTelemetryJob = scope.launch {
+            var sawActive = false
             localFirewallEngine.state.collect { fw ->
                 if (activeNetworkMode != NetworkMode.ZERO_DETOUR_FIREWALL) return@collect
                 if (fw.active) {
+                    sawActive = true
                     _telemetry.update { prev ->
                         prev.copy(
                             state = Tunnel.State.UP,
@@ -205,6 +207,16 @@ class NetForgeTunnelManager private constructor(
                             activeEndpoint = fw.probeHost.ifBlank { "ZERO-DETOUR (Direct Carrier)" },
                             splitTunnelSummary = fw.bypassedSummary,
                             trustScore = 100,
+                        )
+                    }
+                } else if (sawActive) {
+                    sawActive = false
+                    _telemetry.update { prev ->
+                        prev.copy(
+                            state = Tunnel.State.DOWN,
+                            pingMs = 0.0,
+                            jitterMs = 0.0,
+                            lossPercent = 0.0,
                         )
                     }
                 }
@@ -245,9 +257,14 @@ class NetForgeTunnelManager private constructor(
             "Fallback Exclude: ${appContext.packageName}"
         }
 
+        val formattedEndpoint = if (endpointIp.contains(':') && !endpointIp.startsWith('[')) {
+            "[$endpointIp]:$endpointPort"
+        } else {
+            "$endpointIp:$endpointPort"
+        }
         val peer = Peer.Builder()
             .parsePublicKey(profile.peerPublicKey)
-            .parseEndpoint("$endpointIp:$endpointPort")
+            .parseEndpoint(formattedEndpoint)
             .parseAllowedIPs("0.0.0.0/0, ::/0")
             .setPersistentKeepalive(PERSISTENT_KEEPALIVE_SECONDS)
             .build()
@@ -386,32 +403,56 @@ class NetForgeTunnelManager private constructor(
         }
     }
 
-    suspend fun panicReroute(): Result<String> = stateMutex.withLock {
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val profile = activeProfile
-                    ?: throw IllegalStateException("No active WARP profile for reroute")
-                val current = activeEndpoint
-                    ?: throw IllegalStateException("No active endpoint to reroute from")
-
-                val candidates = standbyEndpoints.ifEmpty {
-                    endpointScanner.scanTopEndpoints(appContext, topCount = 5)
-                        .filterNot { it.endpoint == current.endpoint }
+    suspend fun panicReroute(): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val (profile, current, initialStandbys) = stateMutex.withLock {
+                if (tunnel.state.value != Tunnel.State.UP) {
+                    throw IllegalStateException("Tunnel is not active for reroute")
                 }
+                val p = activeProfile
+                    ?: throw IllegalStateException("No active WARP profile for reroute")
+                if (p.isManualImport) {
+                    throw IllegalStateException("Custom WireGuard .conf uses a fixed peer — no WARP standby to swap.")
+                }
+                val c = activeEndpoint
+                    ?: throw IllegalStateException("No active endpoint to reroute from")
+                Triple(p, c, standbyEndpoints)
+            }
+
+            // Scan outside stateMutex so stopBoost() and other transitions are never blocked.
+            val scannedCandidates = if (initialStandbys.isEmpty()) {
+                endpointScanner.scanTopEndpoints(appContext, topCount = 5)
+                    .filterNot { it.endpoint == current.endpoint }
+            } else {
+                emptyList()
+            }
+
+            stateMutex.withLock {
+                if (tunnel.state.value != Tunnel.State.UP) {
+                    throw IllegalStateException("Tunnel stopped during failover scan")
+                }
+                val lockedProfile = activeProfile ?: profile
+                if (lockedProfile.isManualImport) {
+                    throw IllegalStateException("Custom WireGuard .conf uses a fixed peer — no WARP standby to swap.")
+                }
+                val lockedCurrent = activeEndpoint ?: current
+
+                val candidates = standbyEndpoints.ifEmpty { scannedCandidates }
+                    .filterNot { it.endpoint == lockedCurrent.endpoint }
                 val nextBest = candidates.firstOrNull()
                     ?: throw IllegalStateException("No standby route available for failover")
 
                 val networkKey = EndpointScanner.resolveNetworkKey(appContext)
                 val hourBucket = EndpointScanner.currentHourBucket()
                 routeScoreDao.adjustTrustScore(
-                    endpoint = current.endpoint,
+                    endpoint = lockedCurrent.endpoint,
                     networkKey = networkKey,
                     hourBucket = hourBucket,
                     delta = FAILOVER_TRUST_PENALTY,
                 )
 
                 val (nextConfig, splitSummary) = buildSplitTunnelConfig(
-                    profile = profile,
+                    profile = lockedProfile,
                     endpointIp = nextBest.ip,
                     endpointPort = nextBest.port,
                     fastestDns = activeDns,
@@ -422,7 +463,7 @@ class NetForgeTunnelManager private constructor(
                 val newState = goBackend.setState(tunnel, Tunnel.State.UP, nextConfig)
                 tunnel.onStateChange(newState)
 
-                val rotatedStandbys = (candidates.drop(1) + current).distinctBy { it.endpoint }.take(2)
+                val rotatedStandbys = (candidates.drop(1) + lockedCurrent).distinctBy { it.endpoint }.take(2)
                 activeEndpoint = nextBest
                 standbyEndpoints = rotatedStandbys
 
@@ -449,31 +490,60 @@ class NetForgeTunnelManager private constructor(
      * Re-selects the highest-trust endpoint for the newly active physical network
      * and verifies/re-binds the WireGuard GoBackend tunnel after a debounced transport switch.
      */
-    suspend fun healTunnelOnNetworkChange(): Result<String> = stateMutex.withLock {
-        withContext(Dispatchers.IO) {
-            runCatching {
+    suspend fun healTunnelOnNetworkChange(): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val initialProfile = stateMutex.withLock {
+                if (tunnel.state.value != Tunnel.State.UP) {
+                    return@runCatching "Tunnel inactive"
+                }
+                activeProfile
+                    ?: throw IllegalStateException("No active WARP profile for network self-heal")
+            }
+
+            // Never scan or overwrite a manual WireGuard .conf with Cloudflare WARP endpoints.
+            val scanned = if (initialProfile.isManualImport) {
+                emptyList()
+            } else {
+                runCatching {
+                    endpointScanner.scanTopEndpoints(appContext, topCount = 5)
+                }.getOrDefault(emptyList())
+            }
+
+            stateMutex.withLock {
                 if (tunnel.state.value != Tunnel.State.UP) {
                     return@runCatching "Tunnel inactive"
                 }
                 val profile = activeProfile
                     ?: throw IllegalStateException("No active WARP profile for network self-heal")
 
-                val scanned = runCatching {
-                    endpointScanner.scanTopEndpoints(appContext, topCount = 5)
-                }.getOrDefault(emptyList())
-
-                val best = scanned.maxByOrNull { it.trustScore }
-                    ?.takeIf { scanned.isNotEmpty() }
-                    ?.let { highestTrust ->
-                        // Prefer highest-trust route if its latency is reasonable, otherwise lowest score
-                        val topByScore = scanned.first()
-                        if (highestTrust.trustScore - topByScore.trustScore >= 10 && highestTrust.lossPercent < 15.0) {
-                            highestTrust
-                        } else {
-                            topByScore
-                        }
-                    } ?: activeEndpoint
-                    ?: throw IllegalStateException("No endpoint available to re-bind")
+                val best = if (profile.isManualImport) {
+                    activeEndpoint?.copy(
+                        ip = profile.defaultEndpointHost,
+                        port = profile.defaultEndpointPort,
+                    ) ?: ScannedEndpoint(
+                        ip = profile.defaultEndpointHost,
+                        port = profile.defaultEndpointPort,
+                        avgRttMs = 0.0,
+                        avgJitterMs = 0.0,
+                        lossPercent = 0.0,
+                        trustScore = EndpointScanner.DEFAULT_TRUST_SCORE,
+                        score = 0.0,
+                        method = ProbeMethod.ICMP,
+                    )
+                } else {
+                    scanned.maxByOrNull { it.trustScore }
+                        ?.takeIf { scanned.isNotEmpty() }
+                        ?.let { highestTrust ->
+                            // Prefer highest-trust route if its latency is reasonable, otherwise lowest score
+                            val topByScore = scanned.first()
+                            if (highestTrust.trustScore - topByScore.trustScore >= 10 && highestTrust.lossPercent < 15.0) {
+                                highestTrust
+                            } else {
+                                topByScore
+                            }
+                        } ?: activeEndpoint
+                        ?: throw IllegalStateException("No endpoint available to re-bind")
+                }
 
                 val (nextConfig, splitSummary) = buildSplitTunnelConfig(
                     profile = profile,
@@ -488,7 +558,7 @@ class NetForgeTunnelManager private constructor(
                 tunnel.onStateChange(newState)
 
                 activeEndpoint = best
-                if (scanned.size > 1) {
+                if (!profile.isManualImport && scanned.size > 1) {
                     standbyEndpoints = scanned.filterNot { it.endpoint == best.endpoint }.take(2)
                 }
 
@@ -624,7 +694,7 @@ class NetForgeTunnelManager private constructor(
                                     delta = HEALTHY_TRUST_REWARD,
                                 )
                                 val updatedTrust = (current.trustScore + HEALTHY_TRUST_REWARD).coerceIn(0, 100)
-                                if (updatedTrust != current.trustScore) {
+                                if (updatedTrust != current.trustScore && activeEndpoint?.endpoint == current.endpoint) {
                                     activeEndpoint = current.copy(trustScore = updatedTrust)
                                 }
                             }

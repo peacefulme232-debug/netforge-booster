@@ -14,16 +14,20 @@ import android.sun.security.x509.X500Name
 import android.sun.security.x509.X509CertImpl
 import android.sun.security.x509.X509CertInfo
 import io.github.muntashirakon.adb.AbsAdbConnectionManager
+import io.github.muntashirakon.adb.AdbPairingRequiredException
 import io.github.muntashirakon.adb.AdbStream
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import org.conscrypt.Conscrypt
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -39,6 +43,8 @@ import java.security.cert.CertificateFactory
 import java.security.spec.PKCS8EncodedKeySpec
 import java.util.Date
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 data class BuiltInAdbState(
     val connected: Boolean = false,
@@ -88,9 +94,24 @@ class BuiltInAdbManager private constructor(context: Context) {
 
     fun isPaired(): Boolean = prefs.getBoolean(KEY_PAIRED, false)
 
-    fun isConnected(): Boolean = runCatching {
-        connectionManager?.isConnected == true
-    }.getOrDefault(false)
+    fun isConnected(): Boolean {
+        val alive = runCatching {
+            connectionManager?.isConnected == true
+        }.getOrDefault(false)
+        if (!alive && _state.value.connected) {
+            _state.update {
+                it.copy(
+                    connected = false,
+                    message = if (it.paired) {
+                        "Wireless ADB disconnected. Re-enable Wireless Debugging to reconnect."
+                    } else {
+                        "Wireless ADB not paired."
+                    },
+                )
+            }
+        }
+        return alive
+    }
 
     internal fun onPairingServiceStateChanged(
         active: Boolean,
@@ -195,11 +216,51 @@ class BuiltInAdbManager private constructor(context: Context) {
                 }
                 "Built-In NetForge Turbo connected via Wireless ADB!"
             }.onFailure { err ->
-                _state.update {
-                    it.copy(
-                        connected = false,
-                        message = err.message ?: "Wireless ADB reconnect failed.",
+                if (err !is AdbPairingRequiredException) {
+                    _state.update {
+                        it.copy(
+                            connected = false,
+                            message = err.message ?: "Wireless ADB reconnect failed.",
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Manual direct connect fallback to a specific host and port.
+     */
+    suspend fun connectDirect(host: String, port: Int): Result<String> = withContext(Dispatchers.IO) {
+        if (port !in 1..65535) {
+            return@withContext Result.failure(IllegalArgumentException("Invalid connect port: $port"))
+        }
+        val targetHost = host.ifBlank { LOOPBACK_HOST }
+        connectionMutex.withLock {
+            runCatching {
+                val manager = getOrCreateManagerLocked()
+                manager.setHostAddress(targetHost)
+                val connected = try {
+                    manager.connect(targetHost, port)
+                } catch (e: AdbPairingRequiredException) {
+                    handlePairingRequiredRevoked()
+                    throw e
+                }
+                if (!connected || !manager.isConnected) {
+                    throw IllegalStateException(
+                        "Could not connect to Wireless Debugging at $targetHost:$port.",
                     )
+                }
+                markConnected(targetHost, port)
+                "Built-In NetForge Turbo connected via Wireless ADB ($targetHost:$port)!"
+            }.onFailure { err ->
+                if (err !is AdbPairingRequiredException) {
+                    _state.update {
+                        it.copy(
+                            connected = false,
+                            message = err.message ?: "Wireless ADB direct connect failed.",
+                        )
+                    }
                 }
             }
         }
@@ -244,10 +305,27 @@ class BuiltInAdbManager private constructor(context: Context) {
 
             execMutex.withLock {
                 val wrapped = "$command; echo \"${EXIT_MARKER}$?\""
-                val result = withTimeoutOrNull(timeoutSec.coerceIn(2, 30) * 1_000L) {
-                    var stream: AdbStream? = null
+                val timeoutMs = timeoutSec.coerceIn(2, 30) * 1_000L
+                val timedOut = AtomicBoolean(false)
+                val streamRef = AtomicReference<AdbStream?>(null)
+
+                coroutineScope {
+                    val watchdog = launch(Dispatchers.IO) {
+                        delay(timeoutMs)
+                        timedOut.set(true)
+                        runCatching { streamRef.get()?.close() }
+                    }
                     try {
-                        stream = manager.openStream("shell:$wrapped")
+                        val stream = manager.openStream("shell:$wrapped")
+                        streamRef.set(stream)
+                        if (timedOut.get()) {
+                            return@coroutineScope ShellResult(
+                                success = false,
+                                exitCode = 124,
+                                output = "",
+                                error = "ADB shell command timed out after ${timeoutSec}s",
+                            )
+                        }
                         val out = ByteArrayOutputStream()
                         val buf = ByteArray(4096)
                         stream.openInputStream().use { input ->
@@ -257,9 +335,36 @@ class BuiltInAdbManager private constructor(context: Context) {
                                 if (n > 0) out.write(buf, 0, n)
                             }
                         }
+                        if (timedOut.get()) {
+                            return@coroutineScope ShellResult(
+                                success = false,
+                                exitCode = 124,
+                                output = "",
+                                error = "ADB shell command timed out after ${timeoutSec}s",
+                            )
+                        }
                         val rawOutput = out.toString(Charsets.UTF_8.name())
                         parseMarkedShellOutput(rawOutput)
+                    } catch (ce: CancellationException) {
+                        if (timedOut.get()) {
+                            ShellResult(
+                                success = false,
+                                exitCode = 124,
+                                output = "",
+                                error = "ADB shell command timed out after ${timeoutSec}s",
+                            )
+                        } else {
+                            throw ce
+                        }
                     } catch (t: Throwable) {
+                        if (timedOut.get()) {
+                            return@coroutineScope ShellResult(
+                                success = false,
+                                exitCode = 124,
+                                output = "",
+                                error = "ADB shell command timed out after ${timeoutSec}s",
+                            )
+                        }
                         if (!runCatching { manager.isConnected }.getOrDefault(false)) {
                             _state.update {
                                 it.copy(
@@ -275,45 +380,68 @@ class BuiltInAdbManager private constructor(context: Context) {
                             error = "ADB shell error: ${t.message ?: t.javaClass.simpleName}",
                         )
                     } finally {
-                        runCatching { stream?.close() }
+                        watchdog.cancel()
+                        runCatching { streamRef.getAndSet(null)?.close() }
                     }
                 }
-
-                result ?: ShellResult(
-                    success = false,
-                    exitCode = 124,
-                    output = "",
-                    error = "ADB shell command timed out after ${timeoutSec}s",
-                )
             }
         }
+
+    private fun handlePairingRequiredRevoked() {
+        prefs.edit().putBoolean(KEY_PAIRED, false).apply()
+        _state.update {
+            it.copy(
+                paired = false,
+                connected = false,
+                pairingInProgress = false,
+                message = "Wireless Debugging authorization revoked. Please pair again.",
+            )
+        }
+    }
 
     private fun connectInternalLocked(
         manager: NetForgeAdbConnectionManager,
         timeoutMs: Long,
     ): Boolean {
-        // First try known discovered connect port if available
+        // First try known discovered connect port if available with a short 2s timeout
         val knownHost = _state.value.discoveredConnectHost
         val knownPort = _state.value.discoveredConnectPort
         if (knownHost != null && knownPort != null && knownPort in 1..65535) {
-            val directOk = runCatching { manager.connect(knownHost, knownPort) }.getOrDefault(false)
+            val directOk = try {
+                manager.setTimeout(2L, TimeUnit.SECONDS)
+                manager.connect(knownHost, knownPort)
+            } catch (e: AdbPairingRequiredException) {
+                handlePairingRequiredRevoked()
+                throw e
+            } catch (_: Throwable) {
+                false
+            } finally {
+                runCatching { manager.setTimeout(10L, TimeUnit.SECONDS) }
+            }
             if (directOk && manager.isConnected) {
                 markConnected(knownHost, knownPort)
                 return true
             }
+            // Clear dead port so it is never passed to markConnected()
+            _state.update { it.copy(discoveredConnectPort = null) }
         }
 
         // Fall back to libadb's built-in NSD TLS autoConnect (_adb-tls-connect._tcp)
-        val autoOk = runCatching {
+        val autoOk = try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 manager.connectTls(appContext, timeoutMs)
             } else {
                 manager.autoConnect(appContext, timeoutMs)
             }
-        }.getOrDefault(false)
+        } catch (e: AdbPairingRequiredException) {
+            handlePairingRequiredRevoked()
+            throw e
+        } catch (_: Throwable) {
+            false
+        }
 
         if (autoOk && manager.isConnected) {
-            markConnected(manager.hostAddress ?: LOOPBACK_HOST, knownPort)
+            markConnected(manager.hostAddress ?: LOOPBACK_HOST, null)
             return true
         }
         return false
@@ -383,10 +511,25 @@ class BuiltInAdbManager private constructor(context: Context) {
         certImpl.sign(keyPair.private, "SHA256withRSA")
 
         runCatching {
-            keyFile.writeBytes(keyPair.private.encoded)
-            certFile.writeBytes(certImpl.encoded)
+            writeBytesAtomically(keyFile, keyPair.private.encoded)
+            writeBytesAtomically(certFile, certImpl.encoded)
         }
+        prefs.edit().putBoolean(KEY_PAIRED, false).apply()
+        _state.update { it.copy(paired = false, connected = false) }
         return keyPair.private to certImpl
+    }
+
+    private fun writeBytesAtomically(target: File, bytes: ByteArray) {
+        val parent = target.parentFile
+        if (parent != null && !parent.exists()) {
+            parent.mkdirs()
+        }
+        val tmp = File(parent, "${target.name}.tmp")
+        tmp.writeBytes(bytes)
+        if (!tmp.renameTo(target)) {
+            target.writeBytes(bytes)
+            tmp.delete()
+        }
     }
 
     private class NetForgeAdbConnectionManager(
@@ -419,8 +562,8 @@ class BuiltInAdbManager private constructor(context: Context) {
                     if (Security.getProvider("Conscrypt") == null) {
                         Security.insertProviderAt(Conscrypt.newProvider(), 1)
                     }
+                    conscryptInstalled = true
                 }
-                conscryptInstalled = true
             }
         }
 
@@ -428,11 +571,11 @@ class BuiltInAdbManager private constructor(context: Context) {
             val cleaned = raw.replace("\r\n", "\n")
             val markerIdx = cleaned.lastIndexOf(EXIT_MARKER)
             if (markerIdx < 0) {
-                val trimmed = cleaned.trim()
                 return ShellResult(
-                    success = true,
-                    exitCode = 0,
-                    output = trimmed,
+                    success = false,
+                    exitCode = -1,
+                    output = cleaned.trim(),
+                    error = "ADB shell stream closed unexpectedly",
                 )
             }
             val body = cleaned.substring(0, markerIdx).trim()

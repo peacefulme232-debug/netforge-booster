@@ -91,7 +91,7 @@ class BackgroundLockdownController(
             )
         }
 
-        val bucketName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) "restricted" else "rare"
+        val bucketName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) "restricted" else "rare"
         val locked = mutableListOf<String>()
 
         // Batch commands in small chunks to stay fast and avoid shell command length limits.
@@ -146,6 +146,9 @@ class BackgroundLockdownController(
         }
 
         val safePackages = previouslyLocked.filter { isValidPackageName(it) }
+        val restored = mutableSetOf<String>()
+        var allSucceeded = true
+
         for (chunk in safePackages.chunked(BATCH_SIZE)) {
             val script = buildString {
                 for (pkg in chunk) {
@@ -155,14 +158,29 @@ class BackgroundLockdownController(
                 }
                 append("echo RESTORED")
             }
-            shell.execute(script, timeoutSec = 12)
+            val res = shell.execute(script, timeoutSec = 12)
+            if (res.success || res.output.contains("RESTORED")) {
+                restored.addAll(chunk)
+            } else {
+                allSucceeded = false
+            }
         }
 
-        prefs.edit().remove(KEY_LOCKED_PACKAGES).apply()
+        val remaining = previouslyLocked - restored
+        if (remaining.isEmpty()) {
+            prefs.edit().remove(KEY_LOCKED_PACKAGES).apply()
+        } else {
+            prefs.edit().putStringSet(KEY_LOCKED_PACKAGES, remaining).apply()
+        }
+
         return LockdownResult(
-            success = true,
-            lockedPackages = emptyList(),
-            summary = "Background Lockdown OFF: restored ${safePackages.size} apps to active.",
+            success = allSucceeded,
+            lockedPackages = remaining.toList().sorted(),
+            summary = if (allSucceeded) {
+                "Background Lockdown OFF: restored ${restored.size} apps to active."
+            } else {
+                "Background Lockdown partial restore: restored ${restored.size}/${safePackages.size} apps; ${remaining.size} pending."
+            },
         )
     }
 

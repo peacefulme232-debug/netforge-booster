@@ -129,9 +129,13 @@ class CellularRadioController(
         val cmd = buildString {
             if (origMode != null) {
                 append("settings put global preferred_network_mode ").append(origMode).append("; ")
+            } else {
+                append("settings delete global preferred_network_mode; ")
             }
             if (origMode1 != null) {
                 append("settings put global preferred_network_mode1 ").append(origMode1).append("; ")
+            } else {
+                append("settings delete global preferred_network_mode1; ")
             }
             append("settings put global ble_scan_always_enabled ").append(origBle).append("; ")
             append("settings put global wifi_scan_always_enabled ").append(origWifi).append("; ")
@@ -139,18 +143,18 @@ class CellularRadioController(
         }
 
         val res = shell.execute(cmd)
-        if (res.success || res.output.contains("RESTORED")) {
+        val restored = res.success || res.output.contains("RESTORED")
+        if (restored) {
             steps += "Restored preferred_network_mode & RF scan defaults"
+            prefs.edit()
+                .putString(KEY_ACTIVE_MODE, CellularRadioMode.AUTO_DEFAULT.name)
+                .putBoolean(KEY_HAS_BACKUP, false)
+                .apply()
         }
 
-        prefs.edit()
-            .putString(KEY_ACTIVE_MODE, CellularRadioMode.AUTO_DEFAULT.name)
-            .putBoolean(KEY_HAS_BACKUP, false)
-            .apply()
-
         return TurboOperationResult(
-            success = steps.isNotEmpty(),
-            summary = if (steps.isNotEmpty()) {
+            success = restored,
+            summary = if (restored) {
                 "Cellular Radio restored to Auto (Carrier Default)."
             } else {
                 "Radio restore failed: ${res.error ?: "Unknown error"}"

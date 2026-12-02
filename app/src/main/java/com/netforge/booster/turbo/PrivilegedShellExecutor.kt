@@ -50,7 +50,9 @@ class UnifiedShellExecutor(
     private val exceptionHandler = CoroutineExceptionHandler { _, _ -> }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
 
-    private val _state = MutableStateFlow(PrivilegedShellState())
+    private val _state = MutableStateFlow(
+        resolveState(builtInAdb.state.value, shizukuBridge.state.value),
+    )
     override val state: StateFlow<PrivilegedShellState> = _state.asStateFlow()
 
     init {

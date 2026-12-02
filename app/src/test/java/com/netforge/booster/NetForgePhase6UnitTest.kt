@@ -38,10 +38,10 @@ class NetForgePhase6UnitTest {
         assertFalse(DeviceTurboController.isValidPackage(""))
         assertFalse(DeviceTurboController.isValidPackage("..invalid"))
 
-        // Primary Android 14/15, fallback Android 13, and reset commands
+        // Primary Android 14/15 (--mode performance required), fallback Android 13, and reset commands
         val pkg = "com.activision.callofduty.shooter"
         assertEquals(
-            "cmd game set --downscale 0.85 $pkg && cmd game mode performance $pkg",
+            "cmd game set --mode performance --downscale 0.85 $pkg && cmd game mode performance $pkg",
             DeviceTurboController.buildRenderScalePrimaryCommand(pkg, "0.85"),
         )
         assertEquals(
@@ -49,7 +49,7 @@ class NetForgePhase6UnitTest {
             DeviceTurboController.buildRenderScaleFallbackCommand(pkg, "0.75"),
         )
         assertEquals(
-            "cmd game set --downscale disable $pkg ; cmd game reset $pkg ; cmd game mode standard $pkg",
+            "cmd game reset $pkg ; device_config delete game_overlay $pkg ; cmd game mode standard $pkg",
             DeviceTurboController.buildRenderScaleResetCommand(pkg),
         )
     }
