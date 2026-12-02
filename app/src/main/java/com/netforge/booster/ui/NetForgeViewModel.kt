@@ -19,10 +19,14 @@ import com.netforge.booster.ai.MatchPhase
 import com.netforge.booster.data.MatchSessionEntity
 import com.netforge.booster.hud.FloatingHudService
 import com.netforge.booster.net.BoostOptions
+import com.netforge.booster.net.DetourGuard
+import com.netforge.booster.net.DetourGuardResult
+import com.netforge.booster.net.NetworkMode
 import com.netforge.booster.net.ScannedEndpoint
 import com.netforge.booster.net.WarpProfile
 import com.netforge.booster.turbo.CellularRadioMode
 import com.netforge.booster.turbo.DeviceTurboController
+import com.netforge.booster.turbo.PrivilegedShellState
 import com.netforge.booster.turbo.ShizukuStatus
 import com.netforge.booster.turbo.ThermalSeverity
 import com.netforge.booster.util.NetForgeCrashHandler
@@ -37,7 +41,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 enum class PowerMode(val displayName: String, val subtitle: String) {
-    UNCHAINED("UNCHAINED", "300ms probes • Low-latency locks • Zero throttle"),
+    UNCHAINED("UNCHAINED", "300ms probes • Fixed Perf (<40.5°C) • Zero throttle"),
     SMART_COMBAT("SMART COMBAT", "300ms in-match • 1500ms in lobby"),
     THERMAL_GUARD("THERMAL GUARD", "Full routing • Auto 0.85x GPU relief >= 41°C"),
 }
@@ -51,6 +55,8 @@ enum class TunnelDisplayState {
 
 data class DeviceHealthUi(
     val batteryTempC: Float = 0f,
+    val liveFps: Int? = null,
+    val thermalHeadroom: Float? = null,
     val availableRamMb: Long = 0L,
     val totalRamMb: Long = 0L,
     val usedRamMb: Long = 0L,
@@ -65,6 +71,13 @@ data class InstalledAppInfo(
 )
 
 data class NetForgeUiState(
+    // Network Mode & Auto-Detour Guard (Pillar 1)
+    val networkMode: NetworkMode = NetworkMode.ZERO_DETOUR_FIREWALL,
+    val firewallWhitelistPackages: Set<String> = emptySet(),
+    val droppedBackgroundPackets: Long = 0L,
+    val detourGuardWarning: DetourGuardResult? = null,
+    val hasCustomManualConf: Boolean = false,
+
     // Tunnel & Live Telemetry
     val tunnelState: TunnelDisplayState = TunnelDisplayState.DISCONNECTED,
     val activeEndpoint: String = "",
@@ -76,10 +89,11 @@ data class NetForgeUiState(
     val topScannedRoutes: List<ScannedEndpoint> = emptyList(),
     val isScanningRoutes: Boolean = false,
     val splitTunnelSummary: String = "",
-    val statusMessage: String = "Standing by — tap Reactor to engage split-tunnel boost.",
+    val statusMessage: String = "Zero-Detour Firewall ready — tap Reactor for 100% direct carrier routing.",
 
-    // Device Health, Shizuku & Battery
+    // Device Health, Built-In Wireless ADB + Shizuku Fallback & Battery (Pillar 2 & 3)
     val deviceHealth: DeviceHealthUi = DeviceHealthUi(),
+    val shellState: PrivilegedShellState = PrivilegedShellState(),
     val shizukuStatus: ShizukuStatus = ShizukuStatus.NOT_RUNNING,
     val shizukuMessage: String = "Shizuku not running.",
     val isBatteryUnrestricted: Boolean = true,
@@ -87,7 +101,10 @@ data class NetForgeUiState(
     val thermalGuardTriggered: Boolean = false,
     val turboBusy: Boolean = false,
 
-    // Phase 6 Graphics & Frame-Pacing Engine
+    // Graphics, Render Scaling, Shader & Fixed Performance Engine (Pillar 3)
+    val fpsCap: Int? = null,
+    val verifiedGameModeReadback: String? = null,
+    val fixedPerformanceActive: Boolean = false,
     val angleDriverEnabled: Boolean = false,
     val angleDriverActive: Boolean = false,
     val displayClarityLockEnabled: Boolean = false,
@@ -146,15 +163,26 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
         observeSettings()
         observeGroqCredentials()
         observeTunnelTelemetry()
+        observeLocalFirewallStats()
         observeTurboAndHealth()
         observeMatchIntelligence()
         observeHudState()
-        checkOrphanedShizukuBackupOnStartup()
+        checkOrphanedBackupOnStartup()
     }
 
     private fun observeSettings() {
         viewModelScope.launch {
             container.settingsDataStore.data.collectLatest { prefs ->
+                val netModeName = prefs[KEY_NETWORK_MODE] ?: NetworkMode.ZERO_DETOUR_FIREWALL.name
+                val networkMode = NetworkMode.entries.firstOrNull { it.name == netModeName }
+                    ?: NetworkMode.ZERO_DETOUR_FIREWALL
+
+                val whitelistRaw = prefs[KEY_FIREWALL_WHITELIST].orEmpty()
+                val whitelistSet = whitelistRaw.split(',')
+                    .map { it.trim() }
+                    .filter { it.isNotBlank() }
+                    .toSet()
+
                 val modeName = prefs[KEY_POWER_MODE] ?: PowerMode.SMART_COMBAT.name
                 val powerMode = PowerMode.entries.firstOrNull { it.name == modeName }
                     ?: PowerMode.SMART_COMBAT
@@ -164,6 +192,8 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
                     ?: resolveAppLabel(targetPkg)
                 val gpuDownscale = prefs[KEY_GPU_DOWNSCALE]?.takeIf { it in DeviceTurboController.ALLOWED_RENDER_SCALES }
                     ?: "1.0"
+                val fpsCapRaw = prefs[KEY_FPS_CAP] ?: 0
+                val fpsCap = DeviceTurboController.sanitizeFpsCap(fpsCapRaw)
                 val shizukuGpuEnabled = prefs[KEY_SHIZUKU_GPU_ENABLED] ?: false
                 val angleDriverEnabled = prefs[KEY_ANGLE_DRIVER_ENABLED] ?: false
                 val displayClarityLockEnabled = prefs[KEY_DISPLAY_CLARITY_LOCK_ENABLED] ?: false
@@ -175,13 +205,17 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
                 val mtu = (prefs[KEY_MTU] ?: BoostOptions.DEFAULT_MTU).coerceIn(MIN_MTU, MAX_MTU)
 
                 container.matchCoordinator.activePowerModeLabel = powerMode.name
+                container.turboManager.setTargetGamePackage(targetPkg)
 
                 _uiState.update { state ->
                     state.copy(
+                        networkMode = networkMode,
+                        firewallWhitelistPackages = whitelistSet,
                         powerMode = powerMode,
                         targetPackage = targetPkg,
                         targetAppLabel = targetLabel,
                         gpuDownscale = gpuDownscale,
+                        fpsCap = fpsCap,
                         shizukuGpuEnabled = shizukuGpuEnabled,
                         angleDriverEnabled = angleDriverEnabled,
                         displayClarityLockEnabled = displayClarityLockEnabled,
@@ -204,6 +238,16 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
                     groqApiKey = savedKey,
                     groqModel = savedModel,
                 )
+            }
+        }
+    }
+
+    private fun observeLocalFirewallStats() {
+        viewModelScope.launch {
+            container.localFirewallEngine.state.collect { fw ->
+                _uiState.update { prev ->
+                    prev.copy(droppedBackgroundPackets = fw.droppedPackets)
+                }
             }
         }
     }
@@ -252,14 +296,14 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    private fun checkOrphanedShizukuBackupOnStartup() {
+    private fun checkOrphanedBackupOnStartup() {
         viewModelScope.launch {
-            val isBoostActive = container.tunnelManager.telemetry.value.state == Tunnel.State.UP
+            val isBoostActive = container.tunnelManager.isBoostActive()
             if (!isBoostActive) {
                 val restored = container.deviceTurboController.restoreIfOrphanedOnStartup(isBoostActive = false)
                 if (restored) {
                     _uiState.update {
-                        it.copy(statusMessage = "Recovered & restored orphaned Shizuku settings from previous session.")
+                        it.copy(statusMessage = "Recovered & restored orphaned Turbo settings from previous session.")
                     }
                 }
             }
@@ -268,23 +312,31 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
 
     private fun observeTurboAndHealth() {
         viewModelScope.launch {
-            container.turboManager.shizukuState.collect { shizuku ->
+            container.turboManager.shellState.collect { shell ->
                 _uiState.update { prev ->
-                    prev.copy(
-                        shizukuStatus = shizuku.status,
-                        shizukuMessage = shizuku.message,
-                    )
+                    prev.copy(shellState = shell)
                 }
-                if (shizuku.status == ShizukuStatus.READY &&
+                if (shell.isConnected &&
                     _uiState.value.tunnelState == TunnelDisplayState.DISCONNECTED &&
                     container.deviceTurboController.hasOrphanedBackup()
                 ) {
                     val restored = container.deviceTurboController.restoreIfOrphanedOnStartup(isBoostActive = false)
                     if (restored) {
                         _uiState.update {
-                            it.copy(statusMessage = "Auto-restored orphaned Shizuku graphics settings.")
+                            it.copy(statusMessage = "Auto-restored orphaned Turbo graphics settings.")
                         }
                     }
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            container.turboManager.shizukuState.collect { shizuku ->
+                _uiState.update { prev ->
+                    prev.copy(
+                        shizukuStatus = shizuku.status,
+                        shizukuMessage = shizuku.message,
+                    )
                 }
             }
         }
@@ -295,6 +347,8 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
                     prev.copy(
                         angleDriverActive = graphics.angleDriverActive,
                         displayClarityLockActive = graphics.displayClarityActive,
+                        fixedPerformanceActive = graphics.fixedPerformanceActive,
+                        verifiedGameModeReadback = graphics.verifiedGameModeReadback,
                         detectedMaxHz = graphics.detectedMaxHz,
                     )
                 }
@@ -323,6 +377,8 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
                     prev.copy(
                         deviceHealth = DeviceHealthUi(
                             batteryTempC = health.batteryTempC,
+                            liveFps = health.liveFps,
+                            thermalHeadroom = health.thermalHeadroom,
                             availableRamMb = health.availRamMb,
                             totalRamMb = health.totalRamMb,
                             usedRamMb = health.usedRamMb,
@@ -333,23 +389,32 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
                     )
                 }
 
-                // Automatic THERMAL_GUARD protection with 3°C hysteresis:
-                // Engage 0.85x render scale when batteryTempC >= 41.0°C;
-                // only restore user's selected scale after cooling to <= 38.0°C.
                 val snapshot = _uiState.value
-                if (snapshot.powerMode == PowerMode.THERMAL_GUARD &&
-                    snapshot.tunnelState == TunnelDisplayState.CONNECTED &&
-                    snapshot.shizukuStatus == ShizukuStatus.READY
-                ) {
-                    if (health.batteryTempC >= THERMAL_GUARD_TRIGGER_C && !thermalGuardAutoAppliedForBoost) {
-                        thermalGuardAutoAppliedForBoost = true
-                        triggerThermalGuardAutoRelief(snapshot.targetPackage)
-                    } else if (health.batteryTempC > 0f &&
-                        health.batteryTempC <= THERMAL_GUARD_RECOVERY_C &&
-                        thermalGuardAutoAppliedForBoost
+                if (snapshot.tunnelState == TunnelDisplayState.CONNECTED && snapshot.shellState.isConnected) {
+                    // Fixed performance mode thermal safety:
+                    // Revert immediately at >= 41.0°C (or in THERMAL_GUARD); only engage < 40.5°C.
+                    if (snapshot.fixedPerformanceActive &&
+                        (health.batteryTempC >= THERMAL_GUARD_TRIGGER_C || snapshot.powerMode == PowerMode.THERMAL_GUARD)
                     ) {
-                        thermalGuardAutoAppliedForBoost = false
-                        restoreThermalGuardRelief(snapshot.targetPackage, snapshot.gpuDownscale)
+                        viewModelScope.launch {
+                            container.turboManager.setFixedPerformanceMode(false)
+                        }
+                    }
+
+                    // Automatic THERMAL_GUARD protection with 3°C hysteresis:
+                    // Engage 0.85x render scale when batteryTempC >= 41.0°C;
+                    // only restore user's selected scale after cooling to <= 38.0°C.
+                    if (snapshot.powerMode == PowerMode.THERMAL_GUARD) {
+                        if (health.batteryTempC >= THERMAL_GUARD_TRIGGER_C && !thermalGuardAutoAppliedForBoost) {
+                            thermalGuardAutoAppliedForBoost = true
+                            triggerThermalGuardAutoRelief(snapshot.targetPackage)
+                        } else if (health.batteryTempC > 0f &&
+                            health.batteryTempC <= THERMAL_GUARD_RECOVERY_C &&
+                            thermalGuardAutoAppliedForBoost
+                        ) {
+                            thermalGuardAutoAppliedForBoost = false
+                            restoreThermalGuardRelief(snapshot.targetPackage, snapshot.gpuDownscale)
+                        }
                     }
                 }
             }
@@ -409,9 +474,11 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
 
     private fun triggerThermalGuardAutoRelief(targetPackage: String) {
         viewModelScope.launch {
+            container.turboManager.setFixedPerformanceMode(false)
             val result = container.deviceTurboController.applyGpuRelief(
                 pkg = targetPackage,
                 scale = "0.85",
+                fpsCap = _uiState.value.fpsCap,
             )
             _uiState.update { prev ->
                 prev.copy(
@@ -427,6 +494,7 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
             val result = container.deviceTurboController.applyGpuRelief(
                 pkg = targetPackage,
                 scale = userSelectedScale,
+                fpsCap = _uiState.value.fpsCap,
             )
             _uiState.update { prev ->
                 prev.copy(
@@ -439,11 +507,52 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
 
     fun prepareVpnIntent(context: Context): Intent? = container.tunnelManager.prepareVpnIntent(context)
 
+    fun setNetworkMode(mode: NetworkMode) {
+        viewModelScope.launch {
+            container.settingsDataStore.edit { it[KEY_NETWORK_MODE] = mode.name }
+            _uiState.update {
+                it.copy(
+                    networkMode = mode,
+                    detourGuardWarning = null,
+                    statusMessage = "Network Mode -> ${mode.displayName} (${mode.subtitle})",
+                )
+            }
+        }
+    }
+
+    fun dismissDetourWarning() {
+        _uiState.update { it.copy(detourGuardWarning = null) }
+    }
+
+    fun toggleFirewallWhitelistApp(packageName: String) {
+        if (!DeviceTurboController.isValidPackage(packageName)) return
+        viewModelScope.launch {
+            val current = _uiState.value.firewallWhitelistPackages
+            val updated = if (packageName in current) current - packageName else current + packageName
+            container.settingsDataStore.edit {
+                it[KEY_FIREWALL_WHITELIST] = updated.sorted().joinToString(",")
+            }
+            _uiState.update {
+                it.copy(
+                    firewallWhitelistPackages = updated,
+                    statusMessage = if (packageName in updated) {
+                        "Whitelisted $packageName to bypass Zero-Detour Firewall."
+                    } else {
+                        "Removed $packageName from Zero-Detour bypass list."
+                    },
+                )
+            }
+        }
+    }
+
     fun setPowerMode(mode: PowerMode) {
         viewModelScope.launch {
             container.settingsDataStore.edit { it[KEY_POWER_MODE] = mode.name }
             container.matchCoordinator.activePowerModeLabel = mode.name
             applyDynamicWatchdogInterval(mode, _uiState.value.matchPhase)
+            if (mode == PowerMode.THERMAL_GUARD && _uiState.value.fixedPerformanceActive) {
+                container.turboManager.setFixedPerformanceMode(false)
+            }
             if (mode != PowerMode.THERMAL_GUARD) {
                 thermalGuardAutoAppliedForBoost = false
                 _uiState.update { it.copy(thermalGuardTriggered = false) }
@@ -457,7 +566,7 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun startBoost() {
+    fun startBoost(forceWarpBypassDetourGuard: Boolean = false) {
         val state = _uiState.value
         if (state.tunnelState == TunnelDisplayState.CONNECTING ||
             state.tunnelState == TunnelDisplayState.CONNECTED
@@ -466,117 +575,206 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
         }
 
         viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    tunnelState = TunnelDisplayState.CONNECTING,
-                    statusMessage = "Acquiring WARP credentials & fastest Anycast route...",
-                )
-            }
             thermalGuardAutoAppliedForBoost = false
+            _uiState.update { it.copy(detourGuardWarning = null) }
 
-            val profile = cachedProfile ?: container.warpAccountManager
-                .getOrRegisterProfile()
-                .getOrElse { err ->
-                    _uiState.update {
-                        it.copy(
-                            tunnelState = TunnelDisplayState.DISCONNECTED,
-                            statusMessage = "WARP registration failed: ${err.message}",
-                        )
-                    }
-                    return@launch
-                }.also { cachedProfile = it }
-
-            val routes = _uiState.value.topScannedRoutes.ifEmpty {
-                val dnsResults = container.endpointScanner.raceDnsServers()
-                fastestDns = dnsResults.firstOrNull { it.reachable }?.serverIp ?: "1.1.1.1"
-                val scanned = container.endpointScanner.scanTopEndpoints(appContext, topCount = 5)
-                _uiState.update { it.copy(topScannedRoutes = scanned) }
-                scanned
+            if (state.networkMode == NetworkMode.ZERO_DETOUR_FIREWALL) {
+                startZeroDetourMode(state)
+            } else {
+                startWarpOrCustomTunnelMode(state, forceWarpBypassDetourGuard)
             }
+        }
+    }
 
-            val current = _uiState.value
-            val options = BoostOptions(
-                targetPackages = listOf(current.targetPackage),
-                mtu = current.mtu,
-                unchainedMode = current.powerMode == PowerMode.UNCHAINED,
-                enableLowLatencyWifiLock = true,
-                enableCellularKeepalive = current.powerMode == PowerMode.UNCHAINED,
+    private suspend fun startZeroDetourMode(current: NetForgeUiState) {
+        _uiState.update {
+            it.copy(
+                tunnelState = TunnelDisplayState.CONNECTING,
+                statusMessage = "Engaging Zero-Detour Firewall (direct carrier route for ${current.targetAppLabel})...",
             )
+        }
 
-            val result = container.tunnelManager.startBoost(
-                profile = profile,
-                rankedEndpoints = routes,
-                fastestDns = fastestDns,
-                options = options,
+        val options = BoostOptions(
+            targetPackages = listOf(current.targetPackage),
+            mtu = 1500,
+            unchainedMode = current.powerMode == PowerMode.UNCHAINED,
+            enableLowLatencyWifiLock = true,
+            enableCellularKeepalive = false,
+        )
+
+        val result = container.tunnelManager.startZeroDetourFirewall(
+            targetPackage = current.targetPackage,
+            whitelistPackages = current.firewallWhitelistPackages.toList(),
+            options = options,
+        )
+
+        result.fold(
+            onSuccess = {
+                applyPostBoostEnhancements(current)
+                _uiState.update {
+                    it.copy(
+                        tunnelState = TunnelDisplayState.CONNECTED,
+                        statusMessage = "Zero-Detour Firewall UP • 100% direct carrier route for ${current.targetAppLabel}",
+                    )
+                }
+            },
+            onFailure = { err ->
+                _uiState.update {
+                    it.copy(
+                        tunnelState = TunnelDisplayState.DISCONNECTED,
+                        statusMessage = "Zero-Detour Firewall failed: ${err.message}",
+                    )
+                }
+            },
+        )
+    }
+
+    private suspend fun startWarpOrCustomTunnelMode(
+        current: NetForgeUiState,
+        forceBypassDetourGuard: Boolean,
+    ) {
+        _uiState.update {
+            it.copy(
+                tunnelState = TunnelDisplayState.CONNECTING,
+                statusMessage = "Benchmarking Direct RTT vs. WARP route (Auto-Detour Guard)...",
             )
+        }
 
-            result.fold(
-                onSuccess = { telemetry ->
-                    applyDynamicWatchdogInterval(current.powerMode, _uiState.value.matchPhase)
+        val profile = cachedProfile ?: container.warpAccountManager
+            .getOrRegisterProfile()
+            .getOrElse { err ->
+                _uiState.update {
+                    it.copy(
+                        tunnelState = TunnelDisplayState.DISCONNECTED,
+                        statusMessage = "WARP registration failed: ${err.message}",
+                    )
+                }
+                return
+            }.also { cachedProfile = it }
 
-                    // Step 2: Apply configured DeviceTurboController settings if Shizuku is READY
-                    runCatching {
-                        if (container.shizukuBridge.state.value.status == ShizukuStatus.READY ||
-                            container.shizukuBridge.ensureBound(timeoutMs = 2_000L) != null
-                        ) {
-                            if (current.gpuDownscale != "1.0") {
-                                container.deviceTurboController.applyGpuRelief(
-                                    pkg = current.targetPackage,
-                                    scale = current.gpuDownscale,
-                                )
-                            }
-                            if (current.angleDriverEnabled) {
-                                container.deviceTurboController.setAngleDriverEnabled(
-                                    pkg = current.targetPackage,
-                                    enabled = true,
-                                )
-                            }
-                            if (current.displayClarityLockEnabled) {
-                                container.deviceTurboController.applyDisplayClarityLock(
-                                    context = appContext,
-                                    enabled = true,
-                                )
-                            }
-                            if (current.powerMode == PowerMode.UNCHAINED) {
-                                val lockRes = container.turboManager.backgroundLockdownController.engageLockdown(
-                                    protectedGamePackages = setOf(current.targetPackage),
-                                )
-                                if (lockRes.lockedPackages.isNotEmpty()) {
-                                    container.deviceTurboController.recordRestrictedPackagesInBackup(lockRes.lockedPackages)
-                                }
-                            }
-                            if (current.radioLockMode != CellularRadioMode.AUTO_DEFAULT) {
-                                container.turboManager.setCellularRadioMode(current.radioLockMode)
-                            }
-                        }
-                    }
+        val routes = _uiState.value.topScannedRoutes.ifEmpty {
+            val dnsResults = container.endpointScanner.raceDnsServers()
+            fastestDns = dnsResults.firstOrNull { it.reachable }?.serverIp ?: "1.1.1.1"
+            val scanned = container.endpointScanner.scanTopEndpoints(appContext, topCount = 5)
+            _uiState.update { it.copy(topScannedRoutes = scanned) }
+            scanned
+        }
 
-                    // Step 3: Start MatchHeartbeatDetector & BlackBoxRecorder
-                    runCatching { container.matchHeartbeatDetector.startMonitoring() }
-
-                    // Step 4: Start FloatingHudService if toggle enabled and overlay permission granted
-                    runCatching {
-                        if (hudPreferenceEnabled && Settings.canDrawOverlays(appContext)) {
-                            FloatingHudService.start(appContext)
-                        }
-                    }
-
-                    _uiState.update {
-                        it.copy(
-                            tunnelState = TunnelDisplayState.CONNECTED,
-                            statusMessage = "Tunnel active • ${telemetry.activeEndpoint}",
-                        )
-                    }
-                },
-                onFailure = { err ->
-                    _uiState.update {
-                        it.copy(
-                            tunnelState = TunnelDisplayState.DISCONNECTED,
-                            statusMessage = "Boost failed: ${err.message}",
-                        )
-                    }
-                },
+        // Mandatory Auto-Detour Guard before enabling Cloudflare WARP
+        if (!forceBypassDetourGuard && !current.hasCustomManualConf) {
+            val (_, directRttMs) = container.localFirewallEngine.benchmarkDirectRtt()
+            val bestWarpRttMs = routes.firstOrNull()?.avgRttMs ?: 0.0
+            val guard = DetourGuard.evaluate(
+                directRttMs = directRttMs,
+                warpRttMs = bestWarpRttMs,
+                isCustomConf = false,
             )
+            if (guard.blocked) {
+                _uiState.update {
+                    it.copy(
+                        tunnelState = TunnelDisplayState.DISCONNECTED,
+                        detourGuardWarning = guard,
+                        statusMessage = guard.warningMessage,
+                    )
+                }
+                return
+            }
+        }
+
+        val options = BoostOptions(
+            targetPackages = listOf(current.targetPackage),
+            mtu = current.mtu,
+            unchainedMode = current.powerMode == PowerMode.UNCHAINED,
+            enableLowLatencyWifiLock = true,
+            enableCellularKeepalive = current.powerMode == PowerMode.UNCHAINED,
+        )
+
+        val result = container.tunnelManager.startBoost(
+            profile = profile,
+            rankedEndpoints = routes,
+            fastestDns = fastestDns,
+            options = options,
+        )
+
+        result.fold(
+            onSuccess = { telemetry ->
+                applyPostBoostEnhancements(current)
+                _uiState.update {
+                    it.copy(
+                        tunnelState = TunnelDisplayState.CONNECTED,
+                        statusMessage = "Tunnel active • ${telemetry.activeEndpoint}",
+                    )
+                }
+            },
+            onFailure = { err ->
+                _uiState.update {
+                    it.copy(
+                        tunnelState = TunnelDisplayState.DISCONNECTED,
+                        statusMessage = "Boost failed: ${err.message}",
+                    )
+                }
+            },
+        )
+    }
+
+    private suspend fun applyPostBoostEnhancements(current: NetForgeUiState) {
+        applyDynamicWatchdogInterval(current.powerMode, _uiState.value.matchPhase)
+
+        // Apply configured Turbo Engine settings if PrivilegedShellExecutor is connected
+        runCatching {
+            if (container.shellExecutor.ensureReady(timeoutMs = 2_000L)) {
+                // Safe background RAM relief on Boost start (ideal for 4GB devices like Tecno Spark 40)
+                container.turboManager.purgeBackgroundRam()
+
+                if (current.gpuDownscale != "1.0" || current.fpsCap != null) {
+                    container.deviceTurboController.applyGpuRelief(
+                        pkg = current.targetPackage,
+                        scale = current.gpuDownscale,
+                        fpsCap = current.fpsCap,
+                    )
+                }
+                if (current.angleDriverEnabled) {
+                    container.deviceTurboController.setAngleDriverEnabled(
+                        pkg = current.targetPackage,
+                        enabled = true,
+                    )
+                }
+                if (current.displayClarityLockEnabled) {
+                    container.deviceTurboController.applyDisplayClarityLock(
+                        context = appContext,
+                        enabled = true,
+                    )
+                }
+                val tempC = container.turboManager.healthSnapshot.value.batteryTempC
+                if ((current.powerMode == PowerMode.UNCHAINED || current.powerMode == PowerMode.SMART_COMBAT) &&
+                    tempC in 1f..FIXED_PERF_MAX_ENABLE_TEMP_C
+                ) {
+                    container.deviceTurboController.setFixedPerformanceMode(true)
+                } else {
+                    container.deviceTurboController.setFixedPerformanceMode(false)
+                }
+                if (current.powerMode == PowerMode.UNCHAINED) {
+                    val lockRes = container.turboManager.backgroundLockdownController.engageLockdown(
+                        protectedGamePackages = setOf(current.targetPackage) + current.firewallWhitelistPackages,
+                    )
+                    if (lockRes.lockedPackages.isNotEmpty()) {
+                        container.deviceTurboController.recordRestrictedPackagesInBackup(lockRes.lockedPackages)
+                    }
+                }
+                if (current.radioLockMode != CellularRadioMode.AUTO_DEFAULT) {
+                    container.turboManager.setCellularRadioMode(current.radioLockMode)
+                }
+            }
+        }
+
+        // Start MatchHeartbeatDetector & BlackBoxRecorder
+        runCatching { container.matchHeartbeatDetector.startMonitoring() }
+
+        // Start FloatingHudService if toggle enabled and overlay permission granted
+        runCatching {
+            if (hudPreferenceEnabled && Settings.canDrawOverlays(appContext)) {
+                FloatingHudService.start(appContext)
+            }
         }
     }
 
@@ -588,14 +786,34 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
                 it.copy(
                     tunnelState = TunnelDisplayState.DISCONNECTED,
                     thermalGuardTriggered = false,
-                    statusMessage = "Boost disengaged — tunnel closed & tweaks restored.",
+                    statusMessage = "Boost disengaged — firewall/tunnel closed & all tweaks restored.",
                 )
+            }
+        }
+    }
+
+    fun purgeBackgroundRamAndRefresh() {
+        viewModelScope.launch {
+            val ramRes = if (container.shellExecutor.isConnected()) {
+                container.turboManager.purgeBackgroundRam()
+            } else {
+                null
+            }
+            val directPing = container.localFirewallEngine.refreshDirectPingNow()
+            val pingPart = if (directPing < 900.0) "Direct RTT ${directPing.toInt()}ms" else "Direct probe refreshed"
+            val ramPart = ramRes?.summary ?: "Connect Wireless ADB for RAM purge"
+            _uiState.update {
+                it.copy(statusMessage = "$pingPart • $ramPart")
             }
         }
     }
 
     fun panicReroute() {
         if (_uiState.value.tunnelState != TunnelDisplayState.CONNECTED) return
+        if (_uiState.value.networkMode == NetworkMode.ZERO_DETOUR_FIREWALL) {
+            purgeBackgroundRamAndRefresh()
+            return
+        }
         viewModelScope.launch {
             _uiState.update {
                 it.copy(
@@ -658,13 +876,14 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
 
     fun selectRoute(endpoint: ScannedEndpoint) {
         viewModelScope.launch {
-            // Reorder scanned routes so the selected one is first for next boost as well.
             _uiState.update { prev ->
                 val reordered = listOf(endpoint) + prev.topScannedRoutes.filterNot { it.endpoint == endpoint.endpoint }
                 prev.copy(topScannedRoutes = reordered)
             }
 
-            if (_uiState.value.tunnelState == TunnelDisplayState.CONNECTED) {
+            if (_uiState.value.tunnelState == TunnelDisplayState.CONNECTED &&
+                _uiState.value.networkMode == NetworkMode.CUSTOM_TUNNEL_WARP
+            ) {
                 _uiState.update { it.copy(tunnelState = TunnelDisplayState.REROUTING) }
                 val res = container.tunnelManager.selectEndpoint(endpoint)
                 _uiState.update { prev ->
@@ -678,9 +897,33 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
                 }
             } else {
                 _uiState.update {
-                    it.copy(statusMessage = "Pinned ${endpoint.endpoint} as primary route.")
+                    it.copy(statusMessage = "Pinned ${endpoint.endpoint} as primary WARP route.")
                 }
             }
+        }
+    }
+
+    // Pillar 2: Built-In Wireless ADB Pairing & Reconnect
+    fun startWirelessAdbPairing(context: Context) {
+        container.turboManager.startWirelessAdbPairing()
+        _uiState.update {
+            it.copy(
+                statusMessage = "Pairing notification active — open Wireless Debugging -> Pair device with pairing code.",
+            )
+        }
+        runCatching {
+            val devIntent = Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(devIntent)
+        }
+    }
+
+    fun reconnectWirelessAdb() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(statusMessage = "Connecting to Built-In Wireless ADB...") }
+            val msg = container.turboManager.reconnectWirelessAdb()
+            _uiState.update { it.copy(statusMessage = msg) }
         }
     }
 
@@ -696,12 +939,12 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
             } else {
                 null
             }
-            if (state.shizukuStatus == ShizukuStatus.READY) {
+            if (state.shellState.isConnected) {
                 val targetScale = if (enable) state.gpuDownscale else "1.0"
-                if (enable && targetScale != "1.0") {
-                    container.deviceTurboController.applyGpuRelief(targetPkg, targetScale)
+                if (enable && (targetScale != "1.0" || state.fpsCap != null)) {
+                    container.deviceTurboController.applyGpuRelief(targetPkg, targetScale, state.fpsCap)
                 } else if (!enable) {
-                    container.deviceTurboController.applyGpuRelief(targetPkg, "1.0")
+                    container.deviceTurboController.applyGpuRelief(targetPkg, "1.0", null)
                 }
             }
             val nowActive = container.turboManager.gpuReliefController.isActive()
@@ -720,10 +963,27 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             container.settingsDataStore.edit { it[KEY_GPU_DOWNSCALE] = scale }
             _uiState.update { it.copy(gpuDownscale = scale) }
-            if (_uiState.value.shizukuStatus == ShizukuStatus.READY) {
+            if (_uiState.value.shellState.isConnected) {
                 val res = container.deviceTurboController.applyGpuRelief(
                     pkg = _uiState.value.targetPackage,
                     scale = scale,
+                    fpsCap = _uiState.value.fpsCap,
+                )
+                _uiState.update { it.copy(statusMessage = res.summary) }
+            }
+        }
+    }
+
+    fun setFpsCap(cap: Int?) {
+        val safeCap = DeviceTurboController.sanitizeFpsCap(cap)
+        viewModelScope.launch {
+            container.settingsDataStore.edit { it[KEY_FPS_CAP] = safeCap ?: 0 }
+            _uiState.update { it.copy(fpsCap = safeCap) }
+            if (_uiState.value.shellState.isConnected) {
+                val res = container.deviceTurboController.applyGpuRelief(
+                    pkg = _uiState.value.targetPackage,
+                    scale = _uiState.value.gpuDownscale,
+                    fpsCap = safeCap,
                 )
                 _uiState.update { it.copy(statusMessage = res.summary) }
             }
@@ -735,7 +995,7 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
             container.settingsDataStore.edit { it[KEY_ANGLE_DRIVER_ENABLED] = enabled }
             _uiState.update { it.copy(angleDriverEnabled = enabled) }
             val state = _uiState.value
-            if (state.shizukuStatus == ShizukuStatus.READY &&
+            if (state.shellState.isConnected &&
                 (state.tunnelState == TunnelDisplayState.CONNECTED || !enabled)
             ) {
                 val res = container.deviceTurboController.setAngleDriverEnabled(
@@ -752,7 +1012,7 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
             container.settingsDataStore.edit { it[KEY_DISPLAY_CLARITY_LOCK_ENABLED] = enabled }
             _uiState.update { it.copy(displayClarityLockEnabled = enabled) }
             val state = _uiState.value
-            if (state.shizukuStatus == ShizukuStatus.READY &&
+            if (state.shellState.isConnected &&
                 (state.tunnelState == TunnelDisplayState.CONNECTED || !enabled)
             ) {
                 val res = container.deviceTurboController.applyDisplayClarityLock(
@@ -770,7 +1030,7 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
             _uiState.update {
                 it.copy(
                     isWarmingShaders = true,
-                    shaderWarmupStatus = "Warming AOT shaders...",
+                    shaderWarmupStatus = "Warming AOT shaders (speed-profile -f)...",
                 )
             }
             val result = container.deviceTurboController.warmupGameShaders(_uiState.value.targetPackage)
@@ -820,10 +1080,6 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(statusMessage = msg) }
     }
 
-    /**
-     * Returns true if overlay permission is missing and the caller should launch
-     * Settings.ACTION_MANAGE_OVERLAY_PERMISSION.
-     */
     fun toggleFloatingHud(enable: Boolean): Boolean {
         if (!enable) {
             pendingHudAfterOverlayGrant = false
@@ -855,7 +1111,7 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
         _uiState.update {
             it.copy(
                 floatingHudEnabled = started,
-                statusMessage = if (started) "Floating Pit-Wall HUD active." else "Overlay permission required.",
+                statusMessage = if (started) "Floating Pit-Wall HUD active (auto-hides inside NetForge)." else "Overlay permission required.",
             )
         }
         return false
@@ -883,6 +1139,7 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
                 prefs[KEY_TARGET_PACKAGE] = packageName
                 prefs[KEY_TARGET_APP_LABEL] = label
             }
+            container.turboManager.setTargetGamePackage(packageName)
             _uiState.update {
                 it.copy(
                     targetPackage = packageName,
@@ -933,6 +1190,7 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
                     cachedProfile = profile
                     _uiState.update {
                         it.copy(
+                            hasCustomManualConf = false,
                             warpStatusMessage = "WARP ready • Client IP ${profile.clientV4}",
                             statusMessage = "Free WARP profile refreshed (${profile.clientV4}).",
                         )
@@ -955,6 +1213,8 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
                     cachedProfile = profile
                     _uiState.update {
                         it.copy(
+                            hasCustomManualConf = true,
+                            detourGuardWarning = null,
                             warpStatusMessage = "Imported manual WireGuard profile (${profile.clientV4} -> ${profile.defaultEndpointHost}:${profile.defaultEndpointPort})",
                             statusMessage = "Manual WireGuard .conf imported.",
                         )
@@ -1061,8 +1321,15 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
         const val MIN_MTU = 1280
         const val MAX_MTU = 1420
         private const val MAX_JITTER_HISTORY = 20
+        private const val FIXED_PERF_MAX_ENABLE_TEMP_C = 40.4f
         private const val THERMAL_GUARD_TRIGGER_C = 41.0f
         private const val THERMAL_GUARD_RECOVERY_C = 38.0f
+
+        val COMMON_VOICE_APPS = listOf(
+            "com.discord" to "Discord",
+            "com.whatsapp" to "WhatsApp",
+            "org.telegram.messenger" to "Telegram",
+        )
 
         val GROQ_MODELS = listOf(
             "llama-3.3-70b-versatile",
@@ -1070,10 +1337,13 @@ class NetForgeViewModel(application: Application) : AndroidViewModel(application
             "openai/gpt-oss-20b",
         )
 
+        private val KEY_NETWORK_MODE = stringPreferencesKey("network_mode")
+        private val KEY_FIREWALL_WHITELIST = stringPreferencesKey("firewall_whitelist")
         private val KEY_POWER_MODE = stringPreferencesKey("power_mode")
         private val KEY_TARGET_PACKAGE = stringPreferencesKey("target_package")
         private val KEY_TARGET_APP_LABEL = stringPreferencesKey("target_app_label")
         private val KEY_GPU_DOWNSCALE = stringPreferencesKey("gpu_downscale")
+        private val KEY_FPS_CAP = intPreferencesKey("fps_cap")
         private val KEY_SHIZUKU_GPU_ENABLED = booleanPreferencesKey("shizuku_gpu_enabled")
         private val KEY_ANGLE_DRIVER_ENABLED = booleanPreferencesKey("angle_driver_enabled")
         private val KEY_DISPLAY_CLARITY_LOCK_ENABLED = booleanPreferencesKey("display_clarity_lock_enabled")

@@ -72,6 +72,23 @@ class BlackBoxRecorder(
 
     fun isRecording(): Boolean = synchronized(lock) { recording }
 
+    fun currentRecordedDurationSec(nowMs: Long = System.currentTimeMillis()): Int = synchronized(lock) {
+        if (!recording) return 0
+        val elapsedFromStart = if (matchStartedAtMs > 0L) ((nowMs - matchStartedAtMs) / 1000L).toInt() else 0
+        val lastPointSec = recordedPoints.lastOrNull()?.sec ?: 0
+        maxOf(elapsedFromStart, lastPointSec).coerceAtLeast(0)
+    }
+
+    fun discardRecording() {
+        synchronized(lock) {
+            recording = false
+            recordedPoints.clear()
+            matchStartedAtMs = 0L
+            lastCheckpointSec = 0
+        }
+        deleteDraftFile(draftFile)
+    }
+
     fun startRecording(
         initialEndpoint: String,
         initialFailoverCount: Int,

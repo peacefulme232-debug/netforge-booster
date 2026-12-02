@@ -81,9 +81,11 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.netforge.booster.net.DetourGuardResult
+import com.netforge.booster.net.NetworkMode
 import com.netforge.booster.net.ScannedEndpoint
 import com.netforge.booster.turbo.CellularRadioMode
-import com.netforge.booster.turbo.ShizukuStatus
+import com.netforge.booster.turbo.PrivilegedBackend
 import com.netforge.booster.ui.NetForgeUiState
 import com.netforge.booster.ui.PowerMode
 import com.netforge.booster.ui.TunnelDisplayState
@@ -105,12 +107,18 @@ import java.util.Locale
 fun HomeScreen(
     uiState: NetForgeUiState,
     contentPadding: PaddingValues,
+    onSelectNetworkMode: (NetworkMode) -> Unit,
+    onForceWarpAnyway: () -> Unit,
+    onDismissDetourWarning: () -> Unit,
     onSelectPowerMode: (PowerMode) -> Unit,
     onToggleBoost: () -> Unit,
     onLaunchGame: () -> Unit,
     onPanicSwap: () -> Unit,
+    onPurgeAndRefresh: () -> Unit,
     onScanRoutes: () -> Unit,
     onSelectRoute: (ScannedEndpoint) -> Unit,
+    onStartWirelessAdbPairing: () -> Unit,
+    onReconnectWirelessAdb: () -> Unit,
     onToggleGpuRelief: (Boolean) -> Unit,
     onToggleRadioLock: (Boolean) -> Unit,
     onOpenRadioInfo: () -> Unit,
@@ -134,10 +142,11 @@ fun HomeScreen(
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        // 1. Header: Glowing cyan NetForge title + live status icons
+        // 1. Header: Glowing cyan NetForge title + honest live status badges
         CommandDeckHeader(
             isConnected = isConnected,
-            shizukuReady = uiState.shizukuStatus == ShizukuStatus.READY,
+            shellConnected = uiState.shellState.isConnected,
+            shellBadgeLabel = uiState.shellState.backend.badgeLabel,
             thermalGuardTriggered = uiState.thermalGuardTriggered,
             matchPhaseLabel = uiState.matchPhase.name,
         )
@@ -147,6 +156,23 @@ fun HomeScreen(
             BatteryWarningStrip(
                 onUnrestrictClick = onRequestBatteryUnrestrict,
                 onDismiss = onDismissBatteryBanner,
+            )
+        }
+
+        // 2b. Network Mode Switcher (Default: ZERO-DETOUR FIREWALL vs CUSTOM TUNNEL / WARP)
+        NetworkModeSegmentedBar(
+            selectedMode = uiState.networkMode,
+            enabled = !isConnected && !isConnecting,
+            onSelectMode = onSelectNetworkMode,
+        )
+
+        // 2c. Mandatory Auto-Detour Guard Warning Banner (when carrier routes WARP overseas)
+        uiState.detourGuardWarning?.let { detour ->
+            DetourGuardWarningBanner(
+                detour = detour,
+                onSwitchToZeroDetour = { onSelectNetworkMode(NetworkMode.ZERO_DETOUR_FIREWALL) },
+                onForceAnyway = onForceWarpAnyway,
+                onDismiss = onDismissDetourWarning,
             )
         }
 
@@ -164,13 +190,14 @@ fun HomeScreen(
             onToggleBoost = onToggleBoost,
             onLaunchGame = onLaunchGame,
             onPanicSwap = onPanicSwap,
+            onPurgeAndRefresh = onPurgeAndRefresh,
         )
 
-        // 5. 3-Card Monospace Telemetry Row (PING, JITTER + sparkline, TEMP + gauge)
+        // 5. 4-Metric Monospace Telemetry Grid (FPS, PING, JITTER + sparkline, TEMP + gauge)
         TelemetryTriRow(uiState = uiState)
 
-        // 5b. Subtle live status chips when ANGLE Vulkan, Max-Hz Lock, or Thermal Guard 0.85x is engaged
-        if (uiState.angleDriverActive || uiState.displayClarityLockActive || uiState.thermalGuardTriggered) {
+        // 5b. Subtle live status chips when ANGLE Vulkan, Max-Hz Lock, Fixed Perf, or Thermal Guard 0.85x is engaged
+        if (uiState.angleDriverActive || uiState.displayClarityLockActive || uiState.thermalGuardTriggered || uiState.fixedPerformanceActive) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -178,6 +205,13 @@ fun HomeScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                if (uiState.fixedPerformanceActive) {
+                    StatusPillBadge(
+                        icon = Icons.Rounded.Bolt,
+                        label = "Fixed Perf",
+                        tint = NeonEmerald,
+                    )
+                }
                 if (uiState.angleDriverActive) {
                     StatusPillBadge(
                         icon = Icons.Rounded.Memory,
@@ -202,9 +236,10 @@ fun HomeScreen(
             }
         }
 
-        // 6. Active Route IP / Trust Badge + Scan Fastest Routes Button
+        // 6. Active Route / Zero-Detour Firewall Card
         ActiveRouteCard(
             uiState = uiState,
+            onPurgeAndRefresh = onPurgeAndRefresh,
             onScanClick = {
                 showRouteSheet = true
                 if (uiState.topScannedRoutes.isEmpty() && !uiState.isScanningRoutes) {
@@ -213,9 +248,11 @@ fun HomeScreen(
             },
         )
 
-        // 7. Quick Turbo Deck
+        // 7. Quick Turbo Deck (with 1-tap Built-In Wireless ADB pairing/reconnect when disconnected)
         QuickTurboDeck(
             uiState = uiState,
+            onStartWirelessAdbPairing = onStartWirelessAdbPairing,
+            onReconnectWirelessAdb = onReconnectWirelessAdb,
             onToggleGpuRelief = onToggleGpuRelief,
             onToggleRadioLock = onToggleRadioLock,
             onOpenRadioInfo = onOpenRadioInfo,
@@ -263,7 +300,8 @@ fun HomeScreen(
 @Composable
 private fun CommandDeckHeader(
     isConnected: Boolean,
-    shizukuReady: Boolean,
+    shellConnected: Boolean,
+    shellBadgeLabel: String,
     thermalGuardTriggered: Boolean,
     matchPhaseLabel: String,
 ) {
@@ -300,7 +338,7 @@ private fun CommandDeckHeader(
                     letterSpacing = 1.sp,
                 )
                 Text(
-                    text = "COMMAND DECK • $matchPhaseLabel",
+                    text = "V2 COMMAND DECK • $matchPhaseLabel",
                     color = TextSecondary,
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
@@ -310,7 +348,7 @@ private fun CommandDeckHeader(
         }
 
         Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (thermalGuardTriggered) {
@@ -322,14 +360,173 @@ private fun CommandDeckHeader(
             }
             StatusPillBadge(
                 icon = Icons.Rounded.SportsEsports,
-                label = if (shizukuReady) "TURBO" else "STD",
-                tint = if (shizukuReady) NeonEmerald else TextMuted,
+                label = shellBadgeLabel,
+                tint = if (shellConnected) NeonEmerald else TextMuted,
             )
             StatusPillBadge(
                 icon = Icons.Rounded.Shield,
                 label = if (isConnected) "UP" else "OFF",
                 tint = if (isConnected) NeonCyan else TextMuted,
             )
+        }
+    }
+}
+
+@Composable
+private fun NetworkModeSegmentedBar(
+    selectedMode: NetworkMode,
+    enabled: Boolean,
+    onSelectMode: (NetworkMode) -> Unit,
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = ObsidianCard,
+        border = BorderStroke(1.dp, ObsidianCardBorder),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            NetworkMode.entries.forEach { mode ->
+                val active = mode == selectedMode
+                val accent = if (mode == NetworkMode.ZERO_DETOUR_FIREWALL) NeonEmerald else NeonCyan
+                Surface(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(enabled = enabled) { onSelectMode(mode) },
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (active) accent.copy(alpha = 0.16f) else Color.Transparent,
+                    border = if (active) BorderStroke(1.dp, accent) else null,
+                ) {
+                    Column(
+                        modifier = Modifier.padding(vertical = 8.dp, horizontal = 6.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Text(
+                            text = mode.shortLabel,
+                            color = if (active) accent else TextSecondary,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = if (mode == NetworkMode.ZERO_DETOUR_FIREWALL) "Direct • No Hop" else "WG / WARP",
+                            color = TextMuted,
+                            fontSize = 9.sp,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DetourGuardWarningBanner(
+    detour: DetourGuardResult,
+    onSwitchToZeroDetour: () -> Unit,
+    onForceAnyway: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = NeonCrimson.copy(alpha = 0.12f),
+        border = BorderStroke(1.dp, NeonCrimson.copy(alpha = 0.65f)),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "AUTO-DETOUR GUARD BLOCKED WARP",
+                    color = NeonCrimson,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    fontFamily = FontFamily.Monospace,
+                )
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(22.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Dismiss",
+                        tint = TextSecondary,
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
+            }
+            Text(
+                text = detour.warningMessage,
+                color = TextPrimary,
+                fontSize = 11.sp,
+                lineHeight = 16.sp,
+            )
+            Text(
+                text = String.format(
+                    Locale.US,
+                    "Direct RTT: %.0fms • Best WARP RTT: %.0fms (+%.0fms)",
+                    detour.directRttMs,
+                    detour.warpRttMs,
+                    detour.deltaMs,
+                ),
+                color = NeonAmber,
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Button(
+                    onClick = onSwitchToZeroDetour,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = NeonEmerald,
+                        contentColor = ObsidianBackground,
+                    ),
+                    contentPadding = PaddingValues(vertical = 6.dp),
+                ) {
+                    Text(
+                        text = "Use Zero-Detour",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+                OutlinedButton(
+                    onClick = onForceAnyway,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, NeonCrimson),
+                    contentPadding = PaddingValues(vertical = 6.dp),
+                ) {
+                    Text(
+                        text = "Force Anyway",
+                        color = NeonCrimson,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+            }
         }
     }
 }
@@ -484,6 +681,7 @@ private fun ReactorHeroSection(
     onToggleBoost: () -> Unit,
     onLaunchGame: () -> Unit,
     onPanicSwap: () -> Unit,
+    onPurgeAndRefresh: () -> Unit,
 ) {
     val infiniteTransition = rememberInfiniteTransition(label = "reactorPulse")
     val pulseRadius by infiniteTransition.animateFloat(
@@ -631,6 +829,7 @@ private fun ReactorHeroSection(
 
         // Sleek Action Pills right below reactor when connected
         if (isConnected) {
+            val isZeroDetour = uiState.networkMode == NetworkMode.ZERO_DETOUR_FIREWALL
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -659,22 +858,22 @@ private fun ReactorHeroSection(
                 }
 
                 Button(
-                    onClick = onPanicSwap,
+                    onClick = if (isZeroDetour) onPurgeAndRefresh else onPanicSwap,
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(24.dp),
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = NeonCrimson,
-                        contentColor = Color.White,
+                        containerColor = if (isZeroDetour) NeonCyan else NeonCrimson,
+                        contentColor = if (isZeroDetour) ObsidianBackground else Color.White,
                     ),
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.SwapHoriz,
-                        contentDescription = "Panic Swap",
+                        imageVector = if (isZeroDetour) Icons.Rounded.Bolt else Icons.Rounded.SwapHoriz,
+                        contentDescription = if (isZeroDetour) "Purge RAM" else "Panic Swap",
                         modifier = Modifier.size(16.dp),
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = "Panic Swap",
+                        text = if (isZeroDetour) "Purge RAM" else "Panic Swap",
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
                         fontFamily = FontFamily.Monospace,
@@ -688,126 +887,188 @@ private fun ReactorHeroSection(
 @Composable
 private fun TelemetryTriRow(uiState: NetForgeUiState) {
     val tempC = uiState.deviceHealth.batteryTempC
+    val liveFps = uiState.deviceHealth.liveFps
     val isHot = tempC >= 41.0f
     val tempColor = when {
         tempC >= 41.0f -> NeonAmber
         tempC >= 38.0f -> NeonCyan
         else -> NeonEmerald
     }
+    val fpsColor = when {
+        liveFps == null -> TextMuted
+        liveFps >= 55 -> NeonEmerald
+        liveFps >= 40 -> NeonAmber
+        else -> NeonCrimson
+    }
 
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        // PING Card
-        Surface(
-            modifier = Modifier.weight(1f),
-            shape = RoundedCornerShape(16.dp),
-            color = ObsidianCard,
-            border = BorderStroke(1.dp, ObsidianCardBorder),
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Column(
-                modifier = Modifier.padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+            // PING Card
+            Surface(
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(16.dp),
+                color = ObsidianCard,
+                border = BorderStroke(1.dp, ObsidianCardBorder),
             ) {
-                Text(
-                    text = "PING",
-                    color = TextSecondary,
-                    fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace,
-                    letterSpacing = 0.8.sp,
-                )
-                Text(
-                    text = if (uiState.pingMs > 0.0) "${uiState.pingMs.toInt()}ms" else "--",
-                    color = NeonCyan,
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    fontFamily = FontFamily.Monospace,
-                )
-                Text(
-                    text = "Swaps: ${uiState.failoverCount}",
-                    color = TextMuted,
-                    fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace,
-                )
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = if (uiState.networkMode == NetworkMode.ZERO_DETOUR_FIREWALL) "DIRECT PING" else "PING",
+                        color = TextSecondary,
+                        fontSize = 9.sp,
+                        fontFamily = FontFamily.Monospace,
+                        letterSpacing = 0.6.sp,
+                        maxLines = 1,
+                    )
+                    Text(
+                        text = if (uiState.pingMs > 0.0) "${uiState.pingMs.toInt()}ms" else "--",
+                        color = NeonCyan,
+                        fontSize = 19.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                    Text(
+                        text = if (uiState.networkMode == NetworkMode.ZERO_DETOUR_FIREWALL) {
+                            "Blocked: ${uiState.droppedBackgroundPackets}"
+                        } else {
+                            "Swaps: ${uiState.failoverCount}"
+                        },
+                        color = TextMuted,
+                        fontSize = 9.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                    )
+                }
+            }
+
+            // JITTER Card + Sparkline
+            Surface(
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(16.dp),
+                color = ObsidianCard,
+                border = BorderStroke(1.dp, ObsidianCardBorder),
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = "JITTER",
+                        color = TextSecondary,
+                        fontSize = 9.sp,
+                        fontFamily = FontFamily.Monospace,
+                        letterSpacing = 0.6.sp,
+                    )
+                    Text(
+                        text = if (uiState.pingMs > 0.0) {
+                            String.format(Locale.US, "%.1fms", uiState.jitterMs)
+                        } else {
+                            "--"
+                        },
+                        color = if (uiState.jitterMs >= 10.0) NeonAmber else NeonEmerald,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                    JitterSparkline(
+                        points = uiState.jitterHistory,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(16.dp),
+                    )
+                }
+            }
+
+            // TEMP Card + Thermal Gauge
+            Surface(
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(16.dp),
+                color = ObsidianCard,
+                border = BorderStroke(
+                    1.dp,
+                    if (isHot) NeonAmber.copy(alpha = 0.7f) else ObsidianCardBorder,
+                ),
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = "TEMP",
+                        color = TextSecondary,
+                        fontSize = 9.sp,
+                        fontFamily = FontFamily.Monospace,
+                        letterSpacing = 0.6.sp,
+                    )
+                    Text(
+                        text = if (tempC > 0f) String.format(Locale.US, "%.1f°C", tempC) else "--",
+                        color = tempColor,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                    val gaugeProgress = ((tempC - 25f) / 25f).coerceIn(0.05f, 1f)
+                    LinearProgressIndicator(
+                        progress = { if (tempC > 0f) gaugeProgress else 0.05f },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(3.dp)),
+                        color = tempColor,
+                        trackColor = ObsidianSurfaceElevated,
+                    )
+                }
             }
         }
 
-        // JITTER Card + Sparkline
+        // Honest Real FPS & RAM Telemetry Strip (never fabricates FPS when shell disconnected)
         Surface(
-            modifier = Modifier.weight(1f),
-            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(14.dp),
             color = ObsidianCard,
             border = BorderStroke(1.dp, ObsidianCardBorder),
         ) {
-            Column(
-                modifier = Modifier.padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = "JITTER",
-                    color = TextSecondary,
-                    fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace,
-                    letterSpacing = 0.8.sp,
-                )
-                Text(
-                    text = if (uiState.pingMs > 0.0) {
-                        String.format(Locale.US, "%.1fms", uiState.jitterMs)
-                    } else {
-                        "--"
-                    },
-                    color = if (uiState.jitterMs >= 10.0) NeonAmber else NeonEmerald,
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    fontFamily = FontFamily.Monospace,
-                )
-                JitterSparkline(
-                    points = uiState.jitterHistory,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(18.dp),
-                )
-            }
-        }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "LIVE FPS",
+                        color = TextSecondary,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                    Text(
+                        text = if (liveFps != null && liveFps > 0) "${liveFps}fps" else "--fps",
+                        color = fpsColor,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
 
-        // TEMP Card + Thermal Gauge
-        Surface(
-            modifier = Modifier.weight(1f),
-            shape = RoundedCornerShape(16.dp),
-            color = ObsidianCard,
-            border = BorderStroke(
-                1.dp,
-                if (isHot) NeonAmber.copy(alpha = 0.7f) else ObsidianCardBorder,
-            ),
-        ) {
-            Column(
-                modifier = Modifier.padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
+                val ramText = if (uiState.deviceHealth.totalRamMb > 0L) {
+                    "FREE RAM ${uiState.deviceHealth.availableRamMb}MB (${100 - uiState.deviceHealth.ramUsedPercent}%)"
+                } else {
+                    "RAM --"
+                }
                 Text(
-                    text = "TEMP",
+                    text = ramText,
                     color = TextSecondary,
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
-                    letterSpacing = 0.8.sp,
-                )
-                Text(
-                    text = if (tempC > 0f) String.format(Locale.US, "%.1f°C", tempC) else "--",
-                    color = tempColor,
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    fontFamily = FontFamily.Monospace,
-                )
-                val gaugeProgress = ((tempC - 25f) / 25f).coerceIn(0.05f, 1f)
-                LinearProgressIndicator(
-                    progress = { if (tempC > 0f) gaugeProgress else 0.05f },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(5.dp)
-                        .clip(RoundedCornerShape(3.dp)),
-                    color = tempColor,
-                    trackColor = ObsidianSurfaceElevated,
                 )
             }
         }
@@ -851,8 +1112,10 @@ private fun JitterSparkline(
 @Composable
 private fun ActiveRouteCard(
     uiState: NetForgeUiState,
+    onPurgeAndRefresh: () -> Unit,
     onScanClick: () -> Unit,
 ) {
+    val isZeroDetour = uiState.networkMode == NetworkMode.ZERO_DETOUR_FIREWALL
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
@@ -872,20 +1135,26 @@ private fun ActiveRouteCard(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "ACTIVE ANYCAST ROUTE",
+                        text = if (isZeroDetour) "ZERO-DETOUR LOCAL FIREWALL" else "ACTIVE ANYCAST / WIREGUARD ROUTE",
                         color = TextSecondary,
                         fontSize = 10.sp,
                         fontFamily = FontFamily.Monospace,
                         letterSpacing = 0.8.sp,
                     )
                     Text(
-                        text = uiState.activeEndpoint.ifBlank {
-                            uiState.topScannedRoutes.firstOrNull()?.endpoint ?: "Auto-Select on Boost"
+                        text = if (isZeroDetour) {
+                            uiState.activeEndpoint.ifBlank { "100% Direct Carrier Route (No VPN Hop)" }
+                        } else {
+                            uiState.activeEndpoint.ifBlank {
+                                uiState.topScannedRoutes.firstOrNull()?.endpoint ?: "Auto-Select on Boost"
+                            }
                         },
                         color = TextPrimary,
-                        fontSize = 14.sp,
+                        fontSize = 13.sp,
                         fontWeight = FontWeight.Bold,
                         fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
 
@@ -895,7 +1164,7 @@ private fun ActiveRouteCard(
                     border = BorderStroke(1.dp, NeonEmerald.copy(alpha = 0.45f)),
                 ) {
                     Text(
-                        text = "TRUST ${uiState.routeTrustScore}%",
+                        text = if (isZeroDetour) "0ms HOP" else "TRUST ${uiState.routeTrustScore}%",
                         color = NeonEmerald,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
@@ -905,26 +1174,50 @@ private fun ActiveRouteCard(
                 }
             }
 
-            OutlinedButton(
-                onClick = onScanClick,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.65f)),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Radar,
-                    contentDescription = "Scan Fastest Routes",
-                    tint = NeonCyan,
-                    modifier = Modifier.size(16.dp),
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = if (uiState.isScanningRoutes) "Scanning WARP Routes..." else "Scan Fastest Routes",
-                    color = NeonCyan,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = FontFamily.Monospace,
-                )
+            if (isZeroDetour) {
+                OutlinedButton(
+                    onClick = onPurgeAndRefresh,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, NeonEmerald.copy(alpha = 0.65f)),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Bolt,
+                        contentDescription = "Purge RAM & Refresh Direct Ping",
+                        tint = NeonEmerald,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Purge Background RAM & Refresh Ping",
+                        color = NeonEmerald,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+            } else {
+                OutlinedButton(
+                    onClick = onScanClick,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.65f)),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Radar,
+                        contentDescription = "Scan Fastest Routes",
+                        tint = NeonCyan,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (uiState.isScanningRoutes) "Scanning WARP Routes..." else "Scan Fastest Routes",
+                        color = NeonCyan,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
             }
         }
     }
@@ -933,6 +1226,8 @@ private fun ActiveRouteCard(
 @Composable
 private fun QuickTurboDeck(
     uiState: NetForgeUiState,
+    onStartWirelessAdbPairing: () -> Unit,
+    onReconnectWirelessAdb: () -> Unit,
     onToggleGpuRelief: (Boolean) -> Unit,
     onToggleRadioLock: (Boolean) -> Unit,
     onOpenRadioInfo: () -> Unit,
@@ -964,17 +1259,63 @@ private fun QuickTurboDeck(
                     letterSpacing = 1.sp,
                 )
                 Text(
-                    text = "SHIZUKU: ${uiState.shizukuStatus.name}",
-                    color = if (uiState.shizukuStatus == ShizukuStatus.READY) NeonEmerald else TextMuted,
+                    text = uiState.shellState.statusLabel,
+                    color = if (uiState.shellState.isConnected) NeonEmerald else NeonAmber,
                     fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
                     fontFamily = FontFamily.Monospace,
                 )
             }
 
+            if (!uiState.shellState.isConnected) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = onStartWirelessAdbPairing,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, NeonCyan),
+                        contentPadding = PaddingValues(vertical = 6.dp, horizontal = 8.dp),
+                    ) {
+                        Text(
+                            text = "Pair Wireless ADB",
+                            color = NeonCyan,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                        )
+                    }
+                    if (uiState.shellState.isPaired) {
+                        Button(
+                            onClick = onReconnectWirelessAdb,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = NeonEmerald,
+                                contentColor = ObsidianBackground,
+                            ),
+                            contentPadding = PaddingValues(vertical = 6.dp, horizontal = 8.dp),
+                        ) {
+                            Text(
+                                text = "Reconnect Turbo",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+                HorizontalDivider(color = ObsidianCardBorder, thickness = 1.dp)
+            }
+
             QuickTurboRow(
                 icon = Icons.Rounded.Memory,
-                title = "Shizuku GPU Relief",
-                subtitle = "Scale ${uiState.gpuDownscale}x • Lower compositor load",
+                title = "Turbo GPU Relief",
+                subtitle = "Scale ${uiState.gpuDownscale}x • ${uiState.fpsCap?.let { "${it}fps cap" } ?: "Auto FPS"}",
                 checked = uiState.shizukuGpuEnabled,
                 enabled = !uiState.turboBusy,
                 onCheckedChange = onToggleGpuRelief,
@@ -1037,7 +1378,7 @@ private fun QuickTurboDeck(
             QuickTurboRow(
                 icon = Icons.Rounded.PictureInPictureAlt,
                 title = "Floating Pit-Wall HUD",
-                subtitle = "Live ping/jitter/temp pill + 1-tap SWAP",
+                subtitle = "Auto-hides in NetForge • FPS/Ping/Jitter/Temp",
                 checked = uiState.floatingHudEnabled,
                 enabled = true,
                 onCheckedChange = onToggleFloatingHud,

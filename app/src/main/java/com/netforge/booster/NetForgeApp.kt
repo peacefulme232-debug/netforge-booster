@@ -5,6 +5,9 @@ import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.preferencesDataStore
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.ProcessLifecycleOwner
 import com.netforge.booster.ai.BlackBoxRecorder
 import com.netforge.booster.ai.GroqCoachClient
 import com.netforge.booster.ai.MatchHeartbeatDetector
@@ -12,16 +15,22 @@ import com.netforge.booster.ai.MatchIntelligenceCoordinator
 import com.netforge.booster.data.NetForgeDatabase
 import com.netforge.booster.hud.FloatingHudService
 import com.netforge.booster.net.EndpointScanner
+import com.netforge.booster.net.LocalFirewallEngine
 import com.netforge.booster.net.NetForgeTunnelManager
 import com.netforge.booster.net.WarpAccountManager
+import com.netforge.booster.turbo.BuiltInAdbManager
 import com.netforge.booster.turbo.DeviceTurboController
 import com.netforge.booster.turbo.ShizukuBridge
 import com.netforge.booster.turbo.TurboEngineManager
+import com.netforge.booster.turbo.UnifiedShellExecutor
 import com.netforge.booster.util.NetForgeCrashHandler
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -32,8 +41,9 @@ private val Context.netForgeSettingsDataStore: DataStore<Preferences> by prefere
 
 /**
  * Thread-safe application-wide singleton dependency container.
- * Ensures MainActivity, NetForgeViewModel, NetForgeControlService, and FloatingHudService
- * all share the exact same database, DataStore, tunnel, Shizuku turbo, and AI coach instances.
+ * Ensures MainActivity, NetForgeViewModel, NetForgeControlService, LocalFirewallVpnService,
+ * and FloatingHudService all share the exact same database, DataStore, tunnel, Turbo shell,
+ * and AI coach instances.
  */
 class AppContainer(context: Context) {
     private val appContext = context.applicationContext
@@ -41,6 +51,13 @@ class AppContainer(context: Context) {
     private val exceptionHandler = CoroutineExceptionHandler { _, _ -> }
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
     private val cleanupMutex = Mutex()
+
+    private val _isAppInForeground = MutableStateFlow(false)
+    val isAppInForeground: StateFlow<Boolean> = _isAppInForeground.asStateFlow()
+
+    internal fun setAppInForeground(inForeground: Boolean) {
+        _isAppInForeground.value = inForeground
+    }
 
     val database: NetForgeDatabase by lazy {
         NetForgeDatabase.getInstance(appContext)
@@ -54,6 +71,9 @@ class AppContainer(context: Context) {
         NetForgeTunnelManager.getInstance(appContext)
     }
 
+    val localFirewallEngine: LocalFirewallEngine
+        get() = tunnelManager.localFirewallEngine
+
     val warpAccountManager: WarpAccountManager
         get() = tunnelManager.warpAccountManager
 
@@ -64,8 +84,14 @@ class AppContainer(context: Context) {
         TurboEngineManager.getInstance(appContext)
     }
 
+    val builtInAdbManager: BuiltInAdbManager
+        get() = turboManager.builtInAdbManager
+
     val shizukuBridge: ShizukuBridge
         get() = turboManager.shizukuBridge
+
+    val shellExecutor: UnifiedShellExecutor
+        get() = turboManager.shellExecutor
 
     val deviceTurboController: DeviceTurboController
         get() = turboManager.deviceTurboController
@@ -86,11 +112,11 @@ class AppContainer(context: Context) {
     /**
      * Full idempotent Boost teardown executed inside runCatching in deterministic order:
      * 1. Stop FloatingHudService
-     * 2. Finalize any active BlackBoxRecorder session
+     * 2. Finalize any active BlackBoxRecorder session (>= 90s persisted, shorter discarded)
      * 3. Stop MatchHeartbeatDetector
      * 4. Release WifiLock
-     * 5. Restore all Shizuku graphics/driver/display/standby tweaks (deleting shizuku_tweak_backup.json)
-     * 6. Cleanly bring down GoBackend
+     * 5. Restore all Turbo graphics/driver/display/fixed-perf/standby tweaks
+     * 6. Cleanly bring down LocalFirewallEngine and WireGuard GoBackend
      */
     suspend fun performFullBoostCleanup(stopControlService: Boolean = true) {
         cleanupMutex.withLock {
@@ -119,5 +145,19 @@ class NetForgeApp : Application() {
         super.onCreate()
         NetForgeCrashHandler.install(applicationContext)
         container = AppContainer(applicationContext)
+
+        runCatching {
+            ProcessLifecycleOwner.get().lifecycle.addObserver(
+                object : DefaultLifecycleObserver {
+                    override fun onStart(owner: LifecycleOwner) {
+                        container.setAppInForeground(true)
+                    }
+
+                    override fun onStop(owner: LifecycleOwner) {
+                        container.setAppInForeground(false)
+                    }
+                },
+            )
+        }
     }
 }

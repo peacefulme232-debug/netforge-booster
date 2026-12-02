@@ -33,6 +33,7 @@ data class DeviceHealthSnapshot(
     val thermalStatusLabel: String = "NONE",
     val thermalSeverity: ThermalSeverity = ThermalSeverity.COOL,
     val thermalHeadroom: Float? = null,
+    val liveFps: Int? = null,
     val totalRamMb: Long = 0L,
     val usedRamMb: Long = 0L,
     val availRamMb: Long = 0L,
@@ -42,14 +43,16 @@ data class DeviceHealthSnapshot(
 )
 
 /**
- * Live Thermal & RAM Monitor.
+ * Live Thermal, RAM & Real FPS Monitor.
  * Reads RAM via ActivityManager, battery temp via sticky ACTION_BATTERY_CHANGED,
- * Android thermal status/headroom via PowerManager (API 29+/30+), and optionally
- * enriches with SoC/CPU thermal zone readings via Shizuku when bound.
+ * Android thermal status/headroom via PowerManager / `cmd thermalservice headroom 10` (API 35+),
+ * and polls real game FPS every 2s via `dumpsys SurfaceFlinger --timestats -dump`
+ * (falling back to `dumpsys gfxinfo <pkg> framestats`) when PrivilegedShellExecutor is connected.
+ * Never fabricates FPS values when shell is disconnected.
  */
 class ThermalRamMonitor(
     private val context: Context,
-    private val shizuku: ShizukuBridge = ShizukuBridge.getInstance(),
+    private val shell: PrivilegedShellExecutor,
 ) {
     private val appContext = context.applicationContext
     private val exceptionHandler = CoroutineExceptionHandler { _, _ -> }
@@ -61,7 +64,10 @@ class ThermalRamMonitor(
     @Volatile
     private var monitorJob: Job? = null
 
-    fun startMonitoring(intervalMs: Long = 2_500L) {
+    @Volatile
+    var targetGamePackage: String = "com.activision.callofduty.shooter"
+
+    fun startMonitoring(intervalMs: Long = 2_000L) {
         if (monitorJob?.isActive == true) return
         monitorJob = scope.launch {
             while (isActive) {
@@ -79,18 +85,34 @@ class ThermalRamMonitor(
     suspend fun sampleOnce(): DeviceHealthSnapshot {
         val (totalMb, availMb, usedMb, usedPct, lowMem) = readRamStats()
         val batteryTempC = readBatteryTempC()
-        val (thermalStatusCode, thermalLabel, headroom) = readPowerManagerThermal()
+        val (thermalStatusCode, thermalLabel, pmHeadroom) = readPowerManagerThermal()
 
         var cpuTempC: Float? = null
-        var shizukuUsed = false
-        if (shizuku.state.value.serviceBound) {
-            val res = shizuku.execute(
+        var liveFps: Int? = null
+        var resolvedHeadroom: Float? = pmHeadroom
+        var shellEnhanced = false
+
+        if (shell.isConnected()) {
+            // 1. CPU / SoC thermal zones
+            val tempRes = shell.execute(
                 "cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null | head -n 12",
                 timeoutSec = 3,
             )
-            if (res.success && res.output.isNotBlank()) {
-                cpuTempC = parseMaxThermalZoneTempC(res.output)
-                shizukuUsed = cpuTempC != null
+            if (tempRes.success && tempRes.output.isNotBlank()) {
+                cpuTempC = parseMaxThermalZoneTempC(tempRes.output)
+                if (cpuTempC != null) shellEnhanced = true
+            }
+
+            // 2. Real Live FPS via SurfaceFlinger timestats, fallback to gfxinfo framestats
+            liveFps = pollRealLiveFps()
+            if (liveFps != null) shellEnhanced = true
+
+            // 3. Android 15 (API 35+) thermal headroom via cmd thermalservice headroom 10
+            if (Build.VERSION.SDK_INT >= 35) {
+                val hrRes = shell.execute("cmd thermalservice headroom 10", timeoutSec = 3)
+                if (hrRes.success && hrRes.output.isNotBlank()) {
+                    parseThermalHeadroomOutput(hrRes.output)?.let { resolvedHeadroom = it }
+                }
             }
         }
 
@@ -105,14 +127,32 @@ class ThermalRamMonitor(
             cpuTempC = cpuTempC,
             thermalStatusLabel = thermalLabel,
             thermalSeverity = severity,
-            thermalHeadroom = headroom,
+            thermalHeadroom = resolvedHeadroom,
+            liveFps = liveFps,
             totalRamMb = totalMb,
             usedRamMb = usedMb,
             availRamMb = availMb,
             ramUsedPercent = usedPct,
             lowMemory = lowMem,
-            shizukuEnhanced = shizukuUsed,
+            shizukuEnhanced = shellEnhanced,
         )
+    }
+
+    private suspend fun pollRealLiveFps(): Int? {
+        // Primary: SurfaceFlinger --timestats -dump
+        val sfRes = shell.execute("dumpsys SurfaceFlinger --timestats -dump", timeoutSec = 3)
+        if (sfRes.success && sfRes.output.isNotBlank()) {
+            val sfFps = parseSurfaceFlingerFps(sfRes.output)
+            if (sfFps != null) return sfFps
+        }
+
+        // Fallback: dumpsys gfxinfo <pkg> framestats
+        val pkg = targetGamePackage.takeIf { DeviceTurboController.isValidPackage(it) } ?: return null
+        val gfxRes = shell.execute("dumpsys gfxinfo $pkg framestats", timeoutSec = 3)
+        if (gfxRes.success && gfxRes.output.isNotBlank()) {
+            return parseGfxInfoFramestatsFps(gfxRes.output)
+        }
+        return null
     }
 
     private data class RamStats(
@@ -184,10 +224,64 @@ class ThermalRamMonitor(
     }
 
     companion object {
+        private val SF_AVG_FPS_REGEX = Regex("""averageFPS\s*=\s*([0-9]+(?:\.[0-9]+)?)""", RegexOption.IGNORE_CASE)
+        private val THERMAL_FLOAT_REGEX = Regex("""([0-9]+(?:\.[0-9]+)?)""")
+
         fun computeRamUsagePercent(totalMb: Long, availMb: Long): Int {
             if (totalMb <= 0L) return 0
             val used = (totalMb - availMb).coerceIn(0L, totalMb)
             return ((used.toDouble() / totalMb.toDouble()) * 100.0).roundToInt().coerceIn(0, 100)
+        }
+
+        /**
+         * Parses `averageFPS = 59.84` from `dumpsys SurfaceFlinger --timestats -dump`.
+         */
+        fun parseSurfaceFlingerFps(rawOutput: String): Int? {
+            val match = SF_AVG_FPS_REGEX.find(rawOutput) ?: return null
+            val fps = match.groupValues[1].toFloatOrNull() ?: return null
+            if (fps.isNaN() || fps <= 0f || fps > 240f) return null
+            return fps.roundToInt()
+        }
+
+        /**
+         * Parses `PROFILEDATA` rows from `dumpsys gfxinfo <pkg> framestats`
+         * and computes actual FPS from frame IntendedVsync timestamps (column 1, nanoseconds).
+         */
+        fun parseGfxInfoFramestatsFps(rawOutput: String): Int? {
+            val timestampsNs = mutableListOf<Long>()
+            var inProfileData = false
+            for (line in rawOutput.lineSequence()) {
+                val trimmed = line.trim()
+                if (trimmed.startsWith("---PROFILEDATA---")) {
+                    inProfileData = !inProfileData
+                    continue
+                }
+                if (!inProfileData) continue
+                if (trimmed.isEmpty() || trimmed.startsWith("Flags,")) continue
+                val parts = trimmed.split(',')
+                if (parts.size < 3) continue
+                val flags = parts[0].trim().toLongOrNull() ?: continue
+                if (flags != 0L) continue
+                val intendedVsync = parts[1].trim().toLongOrNull() ?: continue
+                if (intendedVsync > 0L) {
+                    timestampsNs += intendedVsync
+                }
+            }
+            if (timestampsNs.size < 2) return null
+            val spanNs = timestampsNs.last() - timestampsNs.first()
+            if (spanNs <= 0L) return null
+            val fps = ((timestampsNs.size - 1) * 1_000_000_000.0) / spanNs.toDouble()
+            if (fps.isNaN() || fps <= 0.0 || fps > 240.0) return null
+            return fps.roundToInt()
+        }
+
+        /**
+         * Parses output from `cmd thermalservice headroom 10` (e.g. "0.42" or "Thermal headroom: 0.42").
+         */
+        fun parseThermalHeadroomOutput(rawOutput: String): Float? {
+            val match = THERMAL_FLOAT_REGEX.find(rawOutput.trim()) ?: return null
+            val value = match.groupValues[1].toFloatOrNull() ?: return null
+            return if (!value.isNaN() && value in 0f..5f) value else null
         }
 
         /**

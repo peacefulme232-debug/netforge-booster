@@ -12,6 +12,7 @@ local.properties
 # Keystores
 *.jks
 *.keystore
+!app/netforge-dev.keystore
 
 # Logs & OS files
 *.log

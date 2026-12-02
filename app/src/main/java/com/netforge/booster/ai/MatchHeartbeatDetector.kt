@@ -32,7 +32,8 @@ enum class HeartbeatTransition {
  *
  * Rules:
  * - LOBBY -> IN_MATCH: >= 3,500 bytes/sec sustained for 20 consecutive seconds.
- * - IN_MATCH -> ANALYZING: < 1,500 bytes/sec sustained for 6 consecutive seconds.
+ * - IN_MATCH -> ANALYZING: < 1,500 bytes/sec sustained for 45 consecutive seconds
+ *   (so loading screens, killcams, respawn timers, and round transitions never split one match).
  * - ANALYZING -> LOBBY (or IDLE if boost stopped) via [onAnalysisFinished].
  */
 class HeartbeatStateMachine {
@@ -113,7 +114,8 @@ class HeartbeatStateMachine {
         const val IN_MATCH_ENTER_THRESHOLD_BPS = 3_500L
         const val IN_MATCH_CONSECUTIVE_SECONDS = 20
         const val MATCH_END_THRESHOLD_BPS = 1_500L
-        const val MATCH_END_CONSECUTIVE_SECONDS = 6
+        const val MATCH_END_CONSECUTIVE_SECONDS = 45
+        const val MIN_PERSIST_DURATION_SEC = 90
     }
 }
 

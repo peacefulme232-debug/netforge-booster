@@ -1,6 +1,16 @@
 # Keep WireGuard native JNI bindings
 -keep class com.wireguard.** { *; }
 
+# Keep Built-In Wireless ADB (libadb-android, Conscrypt, sun-security-android)
+-keep class io.github.muntashirakon.adb.** { *; }
+-keep class org.conscrypt.** { *; }
+-keep class sun.security.** { *; }
+-keep class android.sun.security.** { *; }
+-dontwarn org.conscrypt.**
+-dontwarn sun.security.**
+-dontwarn android.sun.security.**
+-dontwarn io.github.muntashirakon.adb.**
+
 # Keep Shizuku provider, binder interfaces, and NetForge AIDL UserService
 -keep class rikka.shizuku.** { *; }
 -keep class com.netforge.booster.turbo.IShellService** { *; }

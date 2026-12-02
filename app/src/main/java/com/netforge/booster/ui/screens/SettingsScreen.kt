@@ -106,8 +106,12 @@ fun SettingsScreen(
     onLoadApps: suspend () -> List<InstalledAppInfo>,
     onSaveAndTestAi: (apiKey: String, model: String) -> Unit,
     onSelectTargetGame: (packageName: String, label: String) -> Unit,
+    onToggleFirewallWhitelist: (String) -> Unit,
+    onStartWirelessAdbPairing: () -> Unit,
+    onReconnectWirelessAdb: () -> Unit,
     onRequestShizukuPermission: () -> Unit,
     onSelectGpuDownscale: (String) -> Unit,
+    onSelectFpsCap: (Int?) -> Unit,
     onToggleAngleDriver: (Boolean) -> Unit,
     onToggleDisplayClarityLock: (Boolean) -> Unit,
     onWarmupGameShaders: () -> Unit,
@@ -324,24 +328,67 @@ fun SettingsScreen(
                     )
                 }
             }
+
+            HorizontalDivider(color = ObsidianCardBorder, thickness = 1.dp)
+
+            Text(
+                text = "Zero-Detour Voice App Whitelist (Bypass Firewall)",
+                color = TextSecondary,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+            )
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                NetForgeViewModel.COMMON_VOICE_APPS.forEach { (pkg, label) ->
+                    val whitelisted = pkg in uiState.firewallWhitelistPackages
+                    FilterChip(
+                        selected = whitelisted,
+                        onClick = { onToggleFirewallWhitelist(pkg) },
+                        label = {
+                            Text(
+                                text = label,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = NeonEmerald.copy(alpha = 0.18f),
+                            selectedLabelColor = NeonEmerald,
+                            containerColor = ObsidianSurfaceElevated,
+                            labelColor = TextSecondary,
+                        ),
+                        border = FilterChipDefaults.filterChipBorder(
+                            enabled = true,
+                            selected = whitelisted,
+                            borderColor = ObsidianCardBorder,
+                            selectedBorderColor = NeonEmerald,
+                        ),
+                    )
+                }
+            }
         }
 
-        // 3. Shizuku Non-Root Turbo
+        // 3. Built-In NetForge Turbo Engine (Native Wireless ADB + Shizuku Fallback)
         SettingsGlassCard(
-            title = "SHIZUKU NON-ROOT TURBO",
+            title = "BUILT-IN TURBO ENGINE (WIRELESS ADB)",
             icon = {
                 Icon(
                     imageVector = Icons.Rounded.Memory,
-                    contentDescription = "Shizuku Turbo",
+                    contentDescription = "Built-In Turbo Engine",
                     tint = NeonCyan,
                     modifier = Modifier.size(16.dp),
                 )
             },
         ) {
-            val statusColor = when (uiState.shizukuStatus) {
-                ShizukuStatus.READY -> NeonEmerald
-                ShizukuStatus.PERMISSION_REQUIRED, ShizukuStatus.BINDING -> NeonAmber
-                ShizukuStatus.NOT_RUNNING, ShizukuStatus.ERROR -> NeonCrimson
+            val statusColor = when {
+                uiState.shellState.isConnected -> NeonEmerald
+                uiState.shellState.isPairingActive || uiState.shellState.isPaired -> NeonAmber
+                else -> NeonCrimson
             }
 
             Row(
@@ -355,7 +402,7 @@ fun SettingsScreen(
                     border = BorderStroke(1.dp, statusColor.copy(alpha = 0.5f)),
                 ) {
                     Text(
-                        text = "STATUS: ${uiState.shizukuStatus.name}",
+                        text = uiState.shellState.statusLabel,
                         color = statusColor,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
@@ -364,38 +411,87 @@ fun SettingsScreen(
                     )
                 }
 
-                OutlinedButton(
-                    onClick = onRequestShizukuPermission,
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, NeonCyan),
-                ) {
-                    Text(
-                        text = "Request Shizuku Permission",
-                        color = NeonCyan,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace,
-                    )
-                }
+                Text(
+                    text = uiState.shellState.backend.displayName,
+                    color = TextSecondary,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
             }
 
             Text(
-                text = uiState.shizukuMessage,
+                text = uiState.shellState.detailMessage,
                 color = TextSecondary,
                 fontSize = 11.sp,
             )
 
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Button(
+                    onClick = onStartWirelessAdbPairing,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = NeonCyan,
+                        contentColor = ObsidianBackground,
+                    ),
+                ) {
+                    Text(
+                        text = "Pair Wireless ADB",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                    )
+                }
+
+                if (uiState.shellState.isPaired && !uiState.shellState.isConnected) {
+                    OutlinedButton(
+                        onClick = onReconnectWirelessAdb,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, NeonEmerald),
+                    ) {
+                        Text(
+                            text = "Reconnect",
+                            color = NeonEmerald,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+
             HorizontalDivider(color = ObsidianCardBorder, thickness = 1.dp)
 
             Text(
-                text = "3-Step Wireless Debugging Setup:\n" +
-                    "1. Install & open Shizuku from Play Store.\n" +
-                    "2. Enable Developer Options -> Wireless Debugging -> Pair device with pairing code.\n" +
-                    "3. Tap 'Start' in Shizuku, then return here and tap 'Request Shizuku Permission'.",
+                text = "1-Tap Built-In Setup (No External Shizuku Needed):\n" +
+                    "1. Tap 'Pair Wireless ADB' above to open Developer Options.\n" +
+                    "2. Enable Wireless Debugging -> Pair device with pairing code.\n" +
+                    "3. Pull down the notification shade and enter the 6-digit code in NetForge's notification.",
                 color = TextMuted,
                 fontSize = 11.sp,
                 lineHeight = 16.sp,
             )
+
+            OutlinedButton(
+                onClick = onRequestShizukuPermission,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, ObsidianCardBorder),
+            ) {
+                Text(
+                    text = "Shizuku Fallback (${uiState.shizukuStatus.name})",
+                    color = TextSecondary,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
         }
 
         // 3b. Graphics & Frame-Pacing Engine Card
@@ -411,7 +507,7 @@ fun SettingsScreen(
             },
         ) {
             Text(
-                text = "Render Scale",
+                text = "Render Scale Preset",
                 color = TextSecondary,
                 fontSize = 11.sp,
                 fontFamily = FontFamily.Monospace,
@@ -419,12 +515,13 @@ fun SettingsScreen(
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 listOf(
-                    "0.75" to "0.75x (Max FPS)",
-                    "0.85" to "0.85x (Balanced)",
-                    "1.0" to "1.0x (Native)",
+                    "0.70" to "0.70x\nMax FPS",
+                    "0.75" to "0.75x\nTurbo",
+                    "0.85" to "0.85x\nCrisp",
+                    "1.0" to "1.0x\nNative",
                 ).forEach { (value, label) ->
                     val active = uiState.gpuDownscale == value
                     Surface(
@@ -444,10 +541,62 @@ fun SettingsScreen(
                             fontFamily = FontFamily.Monospace,
                             textAlign = TextAlign.Center,
                             maxLines = 2,
-                            modifier = Modifier.padding(vertical = 8.dp, horizontal = 6.dp),
+                            modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp),
                         )
                     }
                 }
+            }
+
+            Text(
+                text = "Optional FPS Cap (Android 13–15 Game Mode)",
+                color = TextSecondary,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                listOf<Pair<Int?, String>>(
+                    null to "Auto",
+                    60 to "60 FPS",
+                    90 to "90 FPS",
+                    120 to "120 FPS",
+                ).forEach { (cap, label) ->
+                    val active = uiState.fpsCap == cap
+                    Surface(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { onSelectFpsCap(cap) },
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (active) NeonEmerald.copy(alpha = 0.16f) else ObsidianSurfaceElevated,
+                        border = BorderStroke(1.dp, if (active) NeonEmerald else ObsidianCardBorder),
+                    ) {
+                        Text(
+                            text = label,
+                            color = if (active) NeonEmerald else TextSecondary,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                            textAlign = TextAlign.Center,
+                            maxLines = 1,
+                            modifier = Modifier.padding(vertical = 7.dp, horizontal = 4.dp),
+                        )
+                    }
+                }
+            }
+
+            uiState.verifiedGameModeReadback?.let { readback ->
+                Text(
+                    text = "Verified: $readback",
+                    color = NeonEmerald,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
 
             HorizontalDivider(color = ObsidianCardBorder, thickness = 1.dp)

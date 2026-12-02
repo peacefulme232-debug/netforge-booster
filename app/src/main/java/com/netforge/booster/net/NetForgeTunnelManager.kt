@@ -73,6 +73,7 @@ class NetForgeTunnelManager private constructor(
     val routeScoreDao: RouteScoreDao = database.routeScoreDao()
     val warpAccountManager = WarpAccountManager(appContext)
     val endpointScanner = EndpointScanner(routeScoreDao)
+    val localFirewallEngine = LocalFirewallEngine.getInstance(appContext)
 
     val tunnel = NetForgeTunnel()
     private val goBackend = GoBackend(appContext)
@@ -85,11 +86,16 @@ class NetForgeTunnelManager private constructor(
     val telemetry: StateFlow<TunnelTelemetry> = _telemetry.asStateFlow()
 
     private var watchdogJob: Job? = null
+    private var firewallTelemetryJob: Job? = null
     private var cellularPulseJob: Job? = null
     private var wifiLock: WifiManager.WifiLock? = null
 
     @Volatile
     private var watchdogIntervalMs: Long = BoostOptions.DEFAULT_PROBE_INTERVAL_MS
+
+    @Volatile
+    var activeNetworkMode: NetworkMode = NetworkMode.ZERO_DETOUR_FIREWALL
+        private set
 
     @Volatile
     private var activeProfile: WarpProfile? = null
@@ -107,20 +113,104 @@ class NetForgeTunnelManager private constructor(
     private var standbyEndpoints: List<ScannedEndpoint> = emptyList()
 
     fun setWatchdogIntervalMs(intervalMs: Long) {
-        watchdogIntervalMs = intervalMs.coerceIn(300L, 5_000L)
+        val clamped = intervalMs.coerceIn(300L, 5_000L)
+        watchdogIntervalMs = clamped
+        localFirewallEngine.setProbeIntervalMs(clamped)
     }
 
     fun prepareVpnIntent(context: Context): Intent? {
-        return GoBackend.VpnService.prepare(context)
+        return android.net.VpnService.prepare(context)
+    }
+
+    fun isBoostActive(): Boolean {
+        return tunnel.state.value == Tunnel.State.UP || localFirewallEngine.state.value.active
     }
 
     fun readTunnelTotalBytes(): Long? = runCatching {
+        if (activeNetworkMode == NetworkMode.ZERO_DETOUR_FIREWALL) return null
         if (tunnel.state.value != Tunnel.State.UP) return null
         val stats = goBackend.getStatistics(tunnel)
         stats.totalRx() + stats.totalTx()
     }.getOrNull()
 
     fun currentActiveOptions(): BoostOptions = activeOptions
+
+    suspend fun startZeroDetourFirewall(
+        targetPackage: String,
+        whitelistPackages: List<String>,
+        options: BoostOptions = BoostOptions(targetPackages = listOf(targetPackage)),
+    ): Result<TunnelTelemetry> = stateMutex.withLock {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                // Ensure WireGuard tunnel is stopped before starting local firewall
+                watchdogJob?.cancel()
+                watchdogJob = null
+                runCatching {
+                    if (tunnel.state.value == Tunnel.State.UP) {
+                        goBackend.setState(tunnel, Tunnel.State.DOWN, null)
+                        tunnel.onStateChange(Tunnel.State.DOWN)
+                    }
+                }
+                NetForgeControlService.stop(appContext)
+
+                activeNetworkMode = NetworkMode.ZERO_DETOUR_FIREWALL
+                activeOptions = options
+                watchdogIntervalMs = options.probeIntervalMs
+
+                if (options.enableLowLatencyWifiLock) {
+                    acquireWifiLock()
+                } else {
+                    releaseWifiLock()
+                }
+
+                localFirewallEngine.start(
+                    targetPackage = targetPackage,
+                    whitelistPackages = whitelistPackages,
+                    probeIntervalMs = options.probeIntervalMs,
+                )
+
+                val initialTelemetry = TunnelTelemetry(
+                    state = Tunnel.State.UP,
+                    pingMs = 0.0,
+                    jitterMs = 0.0,
+                    lossPercent = 0.0,
+                    rxBytes = 0L,
+                    txBytes = 0L,
+                    activeEndpoint = "ZERO-DETOUR (Direct Carrier)",
+                    failoverCount = 0,
+                    splitTunnelSummary = "Direct: $targetPackage",
+                    trustScore = 100,
+                )
+                _telemetry.value = initialTelemetry
+                observeLocalFirewallTelemetry()
+                initialTelemetry
+            }
+        }
+    }
+
+    private fun observeLocalFirewallTelemetry() {
+        firewallTelemetryJob?.cancel()
+        firewallTelemetryJob = scope.launch {
+            localFirewallEngine.state.collect { fw ->
+                if (activeNetworkMode != NetworkMode.ZERO_DETOUR_FIREWALL) return@collect
+                if (fw.active) {
+                    _telemetry.update { prev ->
+                        prev.copy(
+                            state = Tunnel.State.UP,
+                            pingMs = fw.directPingMs,
+                            jitterMs = fw.directJitterMs,
+                            lossPercent = fw.lossPercent,
+                            rxBytes = fw.droppedBytes,
+                            txBytes = fw.droppedPackets,
+                            activeEndpoint = fw.probeHost.ifBlank { "ZERO-DETOUR (Direct Carrier)" },
+                            splitTunnelSummary = fw.bypassedSummary,
+                            trustScore = 100,
+                        )
+                    }
+                }
+            }
+        }
+    }
 
     fun buildSplitTunnelConfig(
         profile: WarpProfile,
@@ -189,6 +279,11 @@ class NetForgeTunnelManager private constructor(
                     method = ProbeMethod.ICMP,
                 )
                 val standbys = rankedEndpoints.drop(1).take(2)
+
+                firewallTelemetryJob?.cancel()
+                firewallTelemetryJob = null
+                localFirewallEngine.stop()
+                activeNetworkMode = NetworkMode.CUSTOM_TUNNEL_WARP
 
                 activeProfile = profile
                 activeDns = fastestDns.ifBlank { DEFAULT_DNS }
@@ -419,10 +514,15 @@ class NetForgeTunnelManager private constructor(
             watchdogJob?.cancel()
             watchdogJob = null
 
+            firewallTelemetryJob?.cancel()
+            firewallTelemetryJob = null
+
             cellularPulseJob?.cancel()
             cellularPulseJob = null
 
             releaseWifiLock()
+
+            runCatching { localFirewallEngine.stop() }
 
             runCatching {
                 val state = goBackend.setState(tunnel, Tunnel.State.DOWN, null)

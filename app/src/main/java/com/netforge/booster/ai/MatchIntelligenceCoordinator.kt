@@ -44,19 +44,21 @@ class MatchIntelligenceCoordinator private constructor(context: Context) {
     val detector = MatchHeartbeatDetector(
         tunnelManager = tunnelManager,
         onMatchStarted = {
-            val t = tunnelManager.telemetry.value
-            val opts = tunnelManager.currentActiveOptions()
-            val targetPkg = opts.targetPackages.firstOrNull() ?: BoostOptions.DEFAULT_GAME_PACKAGE
-            val powerMode = activePowerModeLabel.ifBlank {
-                if (opts.unchainedMode) "UNCHAINED" else "SMART_COMBAT"
+            if (!blackBoxRecorder.isRecording()) {
+                val t = tunnelManager.telemetry.value
+                val opts = tunnelManager.currentActiveOptions()
+                val targetPkg = opts.targetPackages.firstOrNull() ?: BoostOptions.DEFAULT_GAME_PACKAGE
+                val powerMode = activePowerModeLabel.ifBlank {
+                    if (opts.unchainedMode) "UNCHAINED" else "SMART_COMBAT"
+                }
+                blackBoxRecorder.startRecording(
+                    initialEndpoint = t.activeEndpoint,
+                    initialFailoverCount = t.failoverCount,
+                    targetPackage = targetPkg,
+                    powerMode = powerMode,
+                )
+                _statusMessage.value = "Live match detected — recording Black-Box telemetry..."
             }
-            blackBoxRecorder.startRecording(
-                initialEndpoint = t.activeEndpoint,
-                initialFailoverCount = t.failoverCount,
-                targetPackage = targetPkg,
-                powerMode = powerMode,
-            )
-            _statusMessage.value = "Live match detected — recording Black-Box telemetry..."
         },
         onMatchTick = { liveSec ->
             val t = tunnelManager.telemetry.value
@@ -70,13 +72,20 @@ class MatchIntelligenceCoordinator private constructor(context: Context) {
                 currentFailoverCount = t.failoverCount,
             )
         },
-        onMatchFinished = { _, isManual ->
+        onMatchFinished = { durationSec, isManual ->
             val t = tunnelManager.telemetry.value
             val h = turboManager.healthSnapshot.value
             val opts = tunnelManager.currentActiveOptions()
             val targetPkg = opts.targetPackages.firstOrNull() ?: BoostOptions.DEFAULT_GAME_PACKAGE
             val powerMode = activePowerModeLabel.ifBlank {
                 if (opts.unchainedMode) "UNCHAINED" else "SMART_COMBAT"
+            }
+
+            // For auto-detected sessions, discard brief lobby/menu blips under 90s.
+            if (!isManual && durationSec < HeartbeatStateMachine.MIN_PERSIST_DURATION_SEC) {
+                blackBoxRecorder.discardRecording()
+                _statusMessage.value = "Discarded brief lobby/menu activity (${durationSec}s < 90s)."
+                return@MatchHeartbeatDetector
             }
 
             // On manual analysis when no live match is currently being recorded,
@@ -120,7 +129,7 @@ class MatchIntelligenceCoordinator private constructor(context: Context) {
     private val _latestSession = MutableStateFlow<MatchSessionEntity?>(null)
     val latestSession: StateFlow<MatchSessionEntity?> = _latestSession.asStateFlow()
 
-    private val _statusMessage = MutableStateFlow("AI Coach ready — auto-detects matches when tunnel is UP.")
+    private val _statusMessage = MutableStateFlow("AI Coach ready — auto-detects matches when boost is UP.")
     val statusMessage: StateFlow<String> = _statusMessage.asStateFlow()
 
     @Volatile
@@ -154,6 +163,11 @@ class MatchIntelligenceCoordinator private constructor(context: Context) {
 
     suspend fun finalizeIfRecording(): MatchSessionEntity? {
         if (!blackBoxRecorder.isRecording()) return null
+        val elapsedSec = blackBoxRecorder.currentRecordedDurationSec()
+        if (elapsedSec < HeartbeatStateMachine.MIN_PERSIST_DURATION_SEC) {
+            blackBoxRecorder.discardRecording()
+            return null
+        }
         return runCatching {
             val t = tunnelManager.telemetry.value
             val h = turboManager.healthSnapshot.value
@@ -165,10 +179,10 @@ class MatchIntelligenceCoordinator private constructor(context: Context) {
             val saved = blackBoxRecorder.finalizeMatch(
                 targetPackage = targetPkg,
                 powerMode = powerMode,
-                fallbackEndpoint = t.activeEndpoint.ifBlank { "162.159.192.1:2408" },
-                fallbackPingMs = if (t.pingMs > 0.0) t.pingMs else 28.0,
-                fallbackJitterMs = if (t.jitterMs > 0.0) t.jitterMs else 4.0,
-                fallbackTempC = if (h.batteryTempC > 15f) h.batteryTempC else 36.5f,
+                fallbackEndpoint = t.activeEndpoint.ifBlank { "direct/standby" },
+                fallbackPingMs = t.pingMs,
+                fallbackJitterMs = t.jitterMs,
+                fallbackTempC = h.batteryTempC,
                 fallbackFailovers = t.failoverCount,
             )
             _latestSession.value = saved

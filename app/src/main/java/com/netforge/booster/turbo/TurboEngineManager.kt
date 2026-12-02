@@ -12,27 +12,36 @@ data class TurboUiState(
     val lockedAppCount: Int = 0,
     val radioMode: CellularRadioMode = CellularRadioMode.AUTO_DEFAULT,
     val isBusy: Boolean = false,
-    val lastMessage: String = "Turbo ready — connect Shizuku to unlock non-root GPU, Lockdown & Radio controls.",
+    val lastMessage: String = "Turbo ready — pair Built-In Wireless ADB (or Shizuku) for non-root FPS, GPU & RAM controls.",
 )
 
 /**
- * Unified Phase 3 facade coordinating ShizukuBridge, GpuReliefController,
- * BackgroundLockdownController, CellularRadioController, and ThermalRamMonitor.
+ * Unified V2 Turbo Engine facade coordinating:
+ * - BuiltInAdbManager (Priority 1: Native Wireless ADB, no external Shizuku required)
+ * - ShizukuBridge (Priority 2: Automatic fallback)
+ * - UnifiedShellExecutor (PrivilegedShellExecutor)
+ * - GpuReliefController, BackgroundLockdownController, CellularRadioController,
+ *   ThermalRamMonitor (with real FPS & Android 15 thermal headroom), and DeviceTurboController.
  */
 class TurboEngineManager private constructor(context: Context) {
 
     private val appContext = context.applicationContext
+    val builtInAdbManager: BuiltInAdbManager = BuiltInAdbManager.getInstance(appContext)
     val shizukuBridge: ShizukuBridge = ShizukuBridge.getInstance()
-    val gpuReliefController = GpuReliefController(appContext, shizukuBridge)
-    val backgroundLockdownController = BackgroundLockdownController(appContext, shizukuBridge)
-    val cellularRadioController = CellularRadioController(appContext, shizukuBridge)
-    val thermalRamMonitor = ThermalRamMonitor(appContext, shizukuBridge)
+    val shellExecutor: UnifiedShellExecutor = UnifiedShellExecutor(builtInAdbManager, shizukuBridge)
+
+    val gpuReliefController = GpuReliefController(appContext, shellExecutor)
+    val backgroundLockdownController = BackgroundLockdownController(appContext, shellExecutor)
+    val cellularRadioController = CellularRadioController(appContext, shellExecutor)
+    val thermalRamMonitor = ThermalRamMonitor(appContext, shellExecutor)
     val deviceTurboController = DeviceTurboController(
         context = appContext,
-        shizukuBridge = shizukuBridge,
+        shell = shellExecutor,
         backgroundLockdownController = backgroundLockdownController,
     )
 
+    val shellState: StateFlow<PrivilegedShellState> = shellExecutor.state
+    val adbState: StateFlow<BuiltInAdbState> = builtInAdbManager.state
     val shizukuState: StateFlow<ShizukuState> = shizukuBridge.state
     val healthSnapshot: StateFlow<DeviceHealthSnapshot> = thermalRamMonitor.snapshot
     val graphicsState: StateFlow<GraphicsTurboState> = deviceTurboController.graphicsState
@@ -49,11 +58,43 @@ class TurboEngineManager private constructor(context: Context) {
 
     fun start() {
         shizukuBridge.initialize()
-        thermalRamMonitor.startMonitoring()
+        thermalRamMonitor.startMonitoring(intervalMs = 2_000L)
     }
 
     fun stopMonitoring() {
         thermalRamMonitor.stopMonitoring()
+    }
+
+    fun setTargetGamePackage(packageName: String) {
+        if (DeviceTurboController.isValidPackage(packageName)) {
+            thermalRamMonitor.targetGamePackage = packageName
+        }
+    }
+
+    fun startWirelessAdbPairing() {
+        AdbPairingService.start(appContext)
+        _turboState.update {
+            it.copy(lastMessage = "Wireless ADB pairing started — open Developer Options -> Wireless Debugging -> Pair with code.")
+        }
+    }
+
+    fun stopWirelessAdbPairing() {
+        AdbPairingService.stop(appContext)
+    }
+
+    suspend fun reconnectWirelessAdb(): String {
+        _turboState.update { it.copy(isBusy = true) }
+        return try {
+            val res = builtInAdbManager.reconnect(timeoutMs = 5_000L)
+            val msg = res.fold(
+                onSuccess = { it },
+                onFailure = { it.message ?: "Wireless ADB reconnect failed." },
+            )
+            _turboState.update { it.copy(lastMessage = msg) }
+            msg
+        } finally {
+            _turboState.update { it.copy(isBusy = false) }
+        }
     }
 
     fun requestShizukuPermission(): String {
@@ -91,13 +132,30 @@ class TurboEngineManager private constructor(context: Context) {
         }
     }
 
+    suspend fun purgeBackgroundRam(): TurboOperationResult {
+        val res = backgroundLockdownController.purgeBackgroundRam()
+        _turboState.update { it.copy(lastMessage = res.summary) }
+        return res
+    }
+
+    suspend fun setFixedPerformanceMode(enabled: Boolean): TurboOperationResult {
+        val res = deviceTurboController.setFixedPerformanceMode(enabled)
+        _turboState.update { it.copy(lastMessage = res.summary) }
+        return res
+    }
+
     suspend fun toggleGpuRelief(targetGamePackage: String? = null): TurboOperationResult {
         _turboState.update { it.copy(isBusy = true) }
         return try {
+            val tempC = healthSnapshot.value.batteryTempC
+            val allowFixedPerf = tempC in 1f..40.4f
             val result = if (gpuReliefController.isActive()) {
                 gpuReliefController.restoreGpuRelief(targetGamePackage)
             } else {
-                gpuReliefController.enableGpuRelief(targetGamePackage)
+                gpuReliefController.enableGpuRelief(
+                    targetGamePackage = targetGamePackage,
+                    allowFixedPerformanceMode = allowFixedPerf,
+                )
             }
             _turboState.update {
                 it.copy(
@@ -156,39 +214,6 @@ class TurboEngineManager private constructor(context: Context) {
         val msg = cellularRadioController.openRadioInfoActivity(context)
         _turboState.update { it.copy(lastMessage = msg) }
         return msg
-    }
-
-    suspend fun engageFullTurbo(
-        targetGamePackage: String? = null,
-        protectedGamePackages: Set<String> = emptySet(),
-    ): String {
-        _turboState.update { it.copy(isBusy = true) }
-        return try {
-            val bound = shizukuBridge.ensureBound()
-            if (bound == null) {
-                val msg = shizukuBridge.state.value.message
-                _turboState.update { it.copy(lastMessage = msg) }
-                return msg
-            }
-
-            val gpuRes = gpuReliefController.enableGpuRelief(targetGamePackage)
-            val lockRes = backgroundLockdownController.engageLockdown(protectedGamePackages)
-            if (lockRes.lockedPackages.isNotEmpty()) {
-                deviceTurboController.recordRestrictedPackagesInBackup(lockRes.lockedPackages)
-            }
-            val summary = listOf(gpuRes.summary, lockRes.summary).joinToString("\n")
-            _turboState.update {
-                it.copy(
-                    gpuReliefActive = gpuReliefController.isActive(),
-                    lockdownActive = backgroundLockdownController.isActive(),
-                    lockedAppCount = backgroundLockdownController.getLockedPackages().size,
-                    lastMessage = summary,
-                )
-            }
-            summary
-        } finally {
-            _turboState.update { it.copy(isBusy = false) }
-        }
     }
 
     suspend fun restoreAll(): String {

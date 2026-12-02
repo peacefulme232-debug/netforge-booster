@@ -22,6 +22,7 @@ import android.text.style.ForegroundColorSpan
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.LinearLayout
@@ -29,10 +30,13 @@ import android.widget.TextView
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import com.netforge.booster.AppContainer
 import com.netforge.booster.MainActivity
 import com.netforge.booster.NetForgeApp
 import com.netforge.booster.R
+import com.netforge.booster.net.NetworkMode
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -43,6 +47,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -50,8 +55,14 @@ import kotlin.math.abs
 
 /**
  * Ultra-lightweight programmatic WindowManager Pit-Wall HUD overlay.
- * Uses pure Android Views (zero Compose overhead) so RAM and frame-time impact
- * during competitive COD Mobile matches remains negligible.
+ *
+ * V2 Enhancements:
+ * - Auto-hides whenever NetForge itself is in the foreground (via ProcessLifecycleOwner)
+ *   so it NEVER overlaps Analyze Now, Settings, or Home buttons; re-shows immediately when
+ *   switching to COD Mobile or any other app.
+ * - Smooth touch dragging with safe status-bar/cutout clamping & persisted (x, y) in DataStore.
+ * - Context-aware pill: displays `FPS | PING | JITTER | TEMP` plus `PURGE` (Zero-Detour mode)
+ *   or `SWAP` (Custom Tunnel / WARP mode).
  */
 class FloatingHudService : Service() {
 
@@ -64,10 +75,12 @@ class FloatingHudService : Service() {
     private var rootPill: LinearLayout? = null
     private var pillBackground: GradientDrawable? = null
     private var telemetryTextView: TextView? = null
-    private var swapButton: TextView? = null
+    private var actionButton: TextView? = null
+    private var actionButtonBg: GradientDrawable? = null
     private var layoutParams: WindowManager.LayoutParams? = null
     private var telemetryJob: Job? = null
-    private var swapFlashJob: Job? = null
+    private var foregroundObserverJob: Job? = null
+    private var actionFlashJob: Job? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -99,6 +112,7 @@ class FloatingHudService : Service() {
         _isRunning.value = true
         container.turboManager.start()
         attachOverlayIfNeeded()
+        observeForegroundVisibility()
         startTelemetryLoop()
         return START_STICKY
     }
@@ -109,7 +123,8 @@ class FloatingHudService : Service() {
         _isRunning.value = false
         runCatching {
             telemetryJob?.cancel()
-            swapFlashJob?.cancel()
+            foregroundObserverJob?.cancel()
+            actionFlashJob?.cancel()
             serviceScope.cancel()
         }
         runCatching {
@@ -122,9 +137,19 @@ class FloatingHudService : Service() {
         rootPill = null
         pillBackground = null
         telemetryTextView = null
-        swapButton = null
+        actionButton = null
+        actionButtonBg = null
         layoutParams = null
         super.onDestroy()
+    }
+
+    private fun observeForegroundVisibility() {
+        foregroundObserverJob?.cancel()
+        foregroundObserverJob = serviceScope.launch {
+            container.isAppInForeground.collect { inForeground ->
+                rootPill?.visibility = if (inForeground) View.GONE else View.VISIBLE
+            }
+        }
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -146,42 +171,46 @@ class FloatingHudService : Service() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = bg
-            setPadding(dp(12), dp(6), dp(6), dp(6))
+            setPadding(dp(10), dp(5), dp(6), dp(5))
             elevation = dp(8).toFloat()
+            // Start hidden if NetForge itself is currently in the foreground
+            visibility = if (container.isAppInForeground.value) View.GONE else View.VISIBLE
         }
 
         val telemetryTv = TextView(this).apply {
             typeface = Typeface.MONOSPACE
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setTextColor(COLOR_TEXT_PRIMARY)
-            text = "--ms | --j | --°C"
+            text = "--fps | --ms | --j | --°C"
             includeFontPadding = false
-            setPadding(0, 0, dp(10), 0)
+            setPadding(0, 0, dp(8), 0)
         }
         telemetryTextView = telemetryTv
 
-        val swapBg = GradientDrawable().apply {
+        val btnBg = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = dp(14).toFloat()
-            setColor(COLOR_CRIMSON)
+            setColor(COLOR_NEON_CYAN_BTN)
         }
+        actionButtonBg = btnBg
 
-        val swapBtn = TextView(this).apply {
+        val actBtn = TextView(this).apply {
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
             setTextColor(Color.WHITE)
-            text = "SWAP"
+            text = currentActionLabel()
             includeFontPadding = false
-            background = swapBg
-            setPadding(dp(10), dp(5), dp(10), dp(5))
+            background = btnBg
+            setPadding(dp(9), dp(5), dp(9), dp(5))
             isClickable = true
-            setOnClickListener { triggerPanicSwap() }
+            setOnClickListener { triggerContextAction() }
         }
-        swapButton = swapBtn
+        actionButton = actBtn
 
         pill.addView(telemetryTv)
-        pill.addView(swapBtn)
+        pill.addView(actBtn)
 
+        val minY = getSafeTopInsetPx()
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -192,9 +221,26 @@ class FloatingHudService : Service() {
         ).apply {
             gravity = Gravity.TOP or Gravity.START
             x = dp(16)
-            y = dp(96)
+            y = maxOf(minY + dp(8), dp(96))
         }
         layoutParams = params
+
+        // Restore saved (x, y) position from DataStore asynchronously
+        serviceScope.launch {
+            runCatching {
+                val prefs = container.settingsDataStore.data.first()
+                val savedX = prefs[KEY_HUD_POS_X]
+                val savedY = prefs[KEY_HUD_POS_Y]
+                if (savedX != null && savedY != null) {
+                    val clamped = clampPosition(savedX, savedY, pill.width, pill.height)
+                    params.x = clamped.first
+                    params.y = clamped.second
+                    if (pill.isAttachedToWindow) {
+                        windowManager.updateViewLayout(pill, params)
+                    }
+                }
+            }
+        }
 
         val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
         var initialX = 0
@@ -222,15 +268,23 @@ class FloatingHudService : Service() {
                         isDragging = true
                     }
                     if (isDragging) {
-                        lp.x = initialX + dx.toInt()
-                        lp.y = initialY + dy.toInt()
+                        val (clampedX, clampedY) = clampPosition(
+                            rawX = initialX + dx.toInt(),
+                            rawY = initialY + dy.toInt(),
+                            viewWidth = view.width,
+                            viewHeight = view.height,
+                        )
+                        lp.x = clampedX
+                        lp.y = clampedY
                         runCatching { windowManager.updateViewLayout(view, lp) }
                     }
                     true
                 }
 
                 MotionEvent.ACTION_UP -> {
-                    if (!isDragging) {
+                    if (isDragging) {
+                        persistHudPosition(lp.x, lp.y)
+                    } else {
                         view.performClick()
                     }
                     true
@@ -248,6 +302,42 @@ class FloatingHudService : Service() {
         }
     }
 
+    private fun clampPosition(rawX: Int, rawY: Int, viewWidth: Int, viewHeight: Int): Pair<Int, Int> {
+        val dm = resources.displayMetrics
+        val screenW = dm.widthPixels
+        val screenH = dm.heightPixels
+        val topInset = getSafeTopInsetPx()
+        val bottomMargin = (16 * dm.density).toInt()
+        val maxX = (screenW - viewWidth.coerceAtLeast(100)).coerceAtLeast(0)
+        val maxY = (screenH - viewHeight.coerceAtLeast(48) - bottomMargin).coerceAtLeast(topInset)
+        return rawX.coerceIn(0, maxX) to rawY.coerceIn(topInset, maxY)
+    }
+
+    private fun getSafeTopInsetPx(): Int {
+        val resId = resources.getIdentifier("status_bar_height", "dimen", "android")
+        val statusBarPx = if (resId > 0) resources.getDimensionPixelSize(resId) else (28 * resources.displayMetrics.density).toInt()
+        return statusBarPx.coerceAtLeast(0)
+    }
+
+    private fun persistHudPosition(x: Int, y: Int) {
+        serviceScope.launch(Dispatchers.IO) {
+            runCatching {
+                container.settingsDataStore.edit { prefs ->
+                    prefs[KEY_HUD_POS_X] = x
+                    prefs[KEY_HUD_POS_Y] = y
+                }
+            }
+        }
+    }
+
+    private fun currentActionLabel(): String {
+        return if (container.tunnelManager.activeNetworkMode == NetworkMode.ZERO_DETOUR_FIREWALL) {
+            "PURGE"
+        } else {
+            "SWAP"
+        }
+    }
+
     private fun startTelemetryLoop() {
         telemetryJob?.cancel()
         telemetryJob = serviceScope.launch {
@@ -257,12 +347,15 @@ class FloatingHudService : Service() {
             while (isActive) {
                 val telemetry = container.tunnelManager.telemetry.value
                 val health = container.turboManager.healthSnapshot.value
+                val isZeroDetour = container.tunnelManager.activeNetworkMode == NetworkMode.ZERO_DETOUR_FIREWALL
 
+                val fpsVal = health.liveFps
                 val pingInt = telemetry.pingMs.toInt()
                 val jitterVal = telemetry.jitterMs
                 val tempVal = health.batteryTempC
                 val isHot = tempVal >= THERMAL_WARN_TEMP_C
 
+                val fpsStr = if (fpsVal != null && fpsVal > 0) "${fpsVal}fps" else "--fps"
                 val pingStr = if (pingInt > 0) "${pingInt}ms" else "--ms"
                 val jitterStr = String.format(Locale.US, "%.1fj", jitterVal)
                 val tempStr = if (tempVal > 0f) {
@@ -272,6 +365,24 @@ class FloatingHudService : Service() {
                 }
 
                 val builder = SpannableStringBuilder()
+                val fpsStart = builder.length
+                builder.append(fpsStr)
+                builder.setSpan(
+                    ForegroundColorSpan(
+                        when {
+                            fpsVal == null -> COLOR_TEXT_MUTED
+                            fpsVal >= 55 -> COLOR_EMERALD
+                            fpsVal >= 40 -> COLOR_AMBER
+                            else -> COLOR_CRIMSON
+                        },
+                    ),
+                    fpsStart,
+                    builder.length,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                )
+
+                builder.append(" | ")
+
                 val pingStart = builder.length
                 builder.append(pingStr)
                 builder.setSpan(
@@ -297,21 +408,45 @@ class FloatingHudService : Service() {
                 telemetryTextView?.text = builder
                 pillBackground?.setStroke(strokePx, if (isHot) COLOR_AMBER else COLOR_NEON_CYAN)
 
+                if (actionButton?.isEnabled == true) {
+                    actionButton?.text = if (isZeroDetour) "PURGE" else "SWAP"
+                    actionButtonBg?.setColor(if (isZeroDetour) COLOR_NEON_CYAN_BTN else COLOR_CRIMSON)
+                }
+
                 delay(1_000L)
             }
         }
     }
 
-    private fun triggerPanicSwap() {
-        val btn = swapButton ?: return
-        swapFlashJob?.cancel()
-        swapFlashJob = serviceScope.launch {
+    private fun triggerContextAction() {
+        val btn = actionButton ?: return
+        actionFlashJob?.cancel()
+        actionFlashJob = serviceScope.launch {
+            val isZeroDetour = container.tunnelManager.activeNetworkMode == NetworkMode.ZERO_DETOUR_FIREWALL
             btn.isEnabled = false
             btn.text = "..."
-            val result = container.tunnelManager.panicReroute()
-            btn.text = if (result.isSuccess) "SWAPPED" else "NO SWAP"
+
+            if (isZeroDetour) {
+                // Zero-Detour mode: 1-tap background RAM purge (if shell connected) + instant direct ping refresh
+                val ramRes = if (container.shellExecutor.isConnected()) {
+                    container.turboManager.purgeBackgroundRam()
+                } else {
+                    null
+                }
+                val ping = container.localFirewallEngine.refreshDirectPingNow()
+                btn.text = when {
+                    ramRes?.success == true -> "PURGED"
+                    ping < 900.0 -> "${ping.toInt()}ms"
+                    else -> "DONE"
+                }
+            } else {
+                // Custom Tunnel / WARP mode: instant route failover
+                val result = container.tunnelManager.panicReroute()
+                btn.text = if (result.isSuccess) "SWAPPED" else "NO SWAP"
+            }
+
             delay(1_400L)
-            btn.text = "SWAP"
+            btn.text = currentActionLabel()
             btn.isEnabled = true
         }
     }
@@ -323,7 +458,7 @@ class FloatingHudService : Service() {
             "NetForge Pit-Wall HUD",
             NotificationManager.IMPORTANCE_LOW,
         ).apply {
-            description = "Floating live telemetry & 1-tap panic route swap overlay"
+            description = "Floating live FPS, ping, jitter, temp & 1-tap action overlay"
             setShowBadge(false)
         }
         nm.createNotificationChannel(channel)
@@ -353,7 +488,7 @@ class FloatingHudService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle("NetForge Pit-Wall HUD Active")
-            .setContentText("Live ping, jitter, temp & instant SWAP overlay")
+            .setContentText("Auto-hides in NetForge • Shows FPS, ping, jitter & temp in game")
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(contentPendingIntent)
@@ -367,12 +502,17 @@ class FloatingHudService : Service() {
         private const val HUD_NOTIFICATION_ID = 4202
         private const val THERMAL_WARN_TEMP_C = 41.0f
 
+        private val KEY_HUD_POS_X = intPreferencesKey("hud_pos_x")
+        private val KEY_HUD_POS_Y = intPreferencesKey("hud_pos_y")
+
         private val COLOR_PILL_BG = Color.parseColor("#E80B1018")
         private val COLOR_NEON_CYAN = Color.parseColor("#00F0FF")
+        private val COLOR_NEON_CYAN_BTN = Color.parseColor("#008999")
         private val COLOR_EMERALD = Color.parseColor("#00FF88")
         private val COLOR_AMBER = Color.parseColor("#FFB020")
         private val COLOR_CRIMSON = Color.parseColor("#FF3B5C")
         private val COLOR_TEXT_PRIMARY = Color.parseColor("#EAF6FF")
+        private val COLOR_TEXT_MUTED = Color.parseColor("#7A90A4")
 
         const val ACTION_START = "com.netforge.booster.hud.ACTION_START"
         const val ACTION_STOP = "com.netforge.booster.hud.ACTION_STOP"

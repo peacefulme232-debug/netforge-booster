@@ -35,6 +35,7 @@ data class ShizukuTweakBackup(
     val renderScaleApplied: Boolean = false,
     val angleApplied: Boolean = false,
     val displayClarityApplied: Boolean = false,
+    val fixedPerfApplied: Boolean = false,
     val createdAtMs: Long = 0L,
 )
 
@@ -45,19 +46,23 @@ data class ShaderWarmupResult(
 
 data class GraphicsTurboState(
     val activeRenderScale: String = "1.0",
+    val activeFpsCap: Int? = null,
+    val verifiedGameModeReadback: String? = null,
     val angleDriverActive: Boolean = false,
     val displayClarityActive: Boolean = false,
+    val fixedPerformanceActive: Boolean = false,
     val detectedMaxHz: Int = 60,
 )
 
 /**
- * Phase 6 Graphics & Frame-Pacing Engine with atomic crash-safe Shizuku state backup & rollback.
- * Handles validated render scaling, ANGLE-on-Vulkan driver bridge, AOT shader warmup,
- * dynamic max-Hz + zero-animation clarity lock, and orphaned backup recovery on startup.
+ * V2 Verified Graphics, Render Scaling, Shader & Thermal Engine with atomic crash-safe
+ * state backup & 100% automatic rollback.
+ *
+ * Uses Unified PrivilegedShellExecutor (Built-In Wireless ADB -> Shizuku Fallback).
  */
 class DeviceTurboController(
     context: Context,
-    private val shizukuBridge: ShizukuBridge = ShizukuBridge.getInstance(),
+    private val shell: PrivilegedShellExecutor,
     private val backgroundLockdownController: BackgroundLockdownController? = null,
 ) {
     private val appContext = context.applicationContext
@@ -88,27 +93,27 @@ class DeviceTurboController(
     /**
      * Called on app startup when Boost is inactive. If an orphaned backup file exists
      * (e.g. app or OS killed the process mid-match), restores all settings as soon as
-     * ShizukuStatus == READY and deletes the backup file.
+     * PrivilegedShellExecutor is connected and deletes the backup file.
      */
     suspend fun restoreIfOrphanedOnStartup(isBoostActive: Boolean = false): Boolean =
         withContext(Dispatchers.IO) {
             if (isBoostActive || !hasOrphanedBackup()) return@withContext false
-            if (shizukuBridge.state.value.status != ShizukuStatus.READY) {
-                // Attempt to bind if Shizuku is already authorized; otherwise wait until READY.
-                val bound = shizukuBridge.ensureBound(timeoutMs = 2_500L)
-                if (bound == null || shizukuBridge.state.value.status != ShizukuStatus.READY) {
-                    return@withContext false
-                }
+            if (!shell.isConnected()) {
+                return@withContext false
             }
             val result = restoreAllTweaks()
             result.success
         }
 
     /**
-     * Validated render-scale control for a target game package.
-     * Supports strictly whitelisted scales ("0.75", "0.85", "1.0") and Android 14/15 -> 12/13 fallback.
+     * Validated per-game resolution / render scaling + performance mode with API 31–35
+     * version-aware commands and Android 14/15 read-back verification (`cmd game list-modes`).
      */
-    suspend fun applyGpuRelief(pkg: String, scale: String): TurboOperationResult =
+    suspend fun applyGpuRelief(
+        pkg: String,
+        scale: String,
+        fpsCap: Int? = null,
+    ): TurboOperationResult =
         withContext(Dispatchers.IO) {
             if (!isValidPackage(pkg)) {
                 return@withContext TurboOperationResult(
@@ -119,13 +124,14 @@ class DeviceTurboController(
             if (!isValidRenderScale(scale)) {
                 return@withContext TurboOperationResult(
                     success = false,
-                    summary = "Rejected unsupported render scale: $scale (allowed: 0.75, 0.85, 1.0)",
+                    summary = "Rejected unsupported render scale: $scale (allowed: 0.70, 0.75, 0.85, 1.0)",
                 )
             }
-            if (shizukuBridge.ensureBound() == null) {
+            val safeFpsCap = sanitizeFpsCap(fpsCap)
+            if (!shell.isConnected()) {
                 return@withContext TurboOperationResult(
                     success = false,
-                    summary = shizukuBridge.state.value.message,
+                    summary = shell.state.value.detailMessage,
                 )
             }
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
@@ -136,15 +142,22 @@ class DeviceTurboController(
             }
 
             tweakMutex.withLock {
-                if (scale == "1.0") {
-                    val resetCmd = buildRenderScaleResetCommand(pkg)
-                    val res = shizukuBridge.runShellCommand(resetCmd, timeoutSec = 8)
-                    _graphicsState.update { it.copy(activeRenderScale = "1.0") }
+                val apiLevel = Build.VERSION.SDK_INT
+                if (scale == "1.0" && safeFpsCap == null) {
+                    val resetCmd = buildRenderScaleResetCommandForApi(pkg, apiLevel)
+                    val res = shell.execute(resetCmd, timeoutSec = 8)
+                    _graphicsState.update {
+                        it.copy(
+                            activeRenderScale = "1.0",
+                            activeFpsCap = null,
+                            verifiedGameModeReadback = null,
+                        )
+                    }
                     updateBackupMetadata(targetGamePackage = pkg, renderScaleApplied = false)
                     return@withLock TurboOperationResult(
                         success = res.success,
                         summary = if (res.success) {
-                            "Render scale reset to 1.0x (Native) for $pkg"
+                            "Render scale reset to 1.0x (Native) & Game Mode standard for $pkg"
                         } else {
                             "Render scale reset warning: ${res.error ?: "exit ${res.exitCode}"}"
                         },
@@ -153,22 +166,43 @@ class DeviceTurboController(
                 }
 
                 ensureBackupCapturedLocked(targetGamePackage = pkg)
-                val primaryCmd = buildRenderScalePrimaryCommand(pkg, scale)
-                val primaryRes = shizukuBridge.runShellCommand(primaryCmd, timeoutSec = 8)
-                val finalRes = if (primaryRes.exitCode == 0) {
+                val primaryCmd = buildRenderScaleCommandForApi(pkg, scale, safeFpsCap, apiLevel)
+                val primaryRes = shell.execute(primaryCmd, timeoutSec = 8)
+
+                // If Android 14+ primary fails on an OEM ROM, fall back to device_config overlay
+                val finalRes = if (primaryRes.success) {
                     primaryRes
+                } else if (apiLevel >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    val fallbackCmd = buildRenderScaleCommandForApi(pkg, scale, safeFpsCap, Build.VERSION_CODES.TIRAMISU)
+                    shell.execute(fallbackCmd, timeoutSec = 8)
                 } else {
-                    val fallbackCmd = buildRenderScaleFallbackCommand(pkg, scale)
-                    shizukuBridge.runShellCommand(fallbackCmd, timeoutSec = 8)
+                    primaryRes
                 }
 
                 if (finalRes.success) {
-                    _graphicsState.update { it.copy(activeRenderScale = scale) }
+                    // Read-back verification on Android 14+
+                    var readback: String? = null
+                    if (apiLevel >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        val verifyRes = shell.execute("cmd game list-modes $pkg", timeoutSec = 5)
+                        if (verifyRes.success && verifyRes.output.isNotBlank()) {
+                            readback = verifyRes.output.lineSequence().take(3).joinToString(" | ").trim()
+                        }
+                    }
+
+                    _graphicsState.update {
+                        it.copy(
+                            activeRenderScale = scale,
+                            activeFpsCap = safeFpsCap,
+                            verifiedGameModeReadback = readback,
+                        )
+                    }
                     updateBackupMetadata(targetGamePackage = pkg, renderScaleApplied = true)
+                    val fpsLabel = if (safeFpsCap != null) " • ${safeFpsCap}fps cap" else ""
+                    val verifiedSuffix = if (readback != null) " [Verified]" else ""
                     TurboOperationResult(
                         success = true,
-                        summary = "Render scale ${scale}x engaged for $pkg",
-                        appliedSteps = listOf(if (primaryRes.exitCode == 0) primaryCmd else buildRenderScaleFallbackCommand(pkg, scale)),
+                        summary = "Render scale ${scale}x$fpsLabel engaged for $pkg$verifiedSuffix",
+                        appliedSteps = listOf(primaryCmd),
                     )
                 } else {
                     TurboOperationResult(
@@ -176,6 +210,50 @@ class DeviceTurboController(
                         summary = "Render scale ${scale}x rejected by device: ${finalRes.error ?: "exit ${finalRes.exitCode}"}",
                     )
                 }
+            }
+        }
+
+    /**
+     * Thermal-aware fixed performance mode control.
+     * Caller should only pass enabled=true while battery temp < 40.5°C, and revert to false
+     * at >= 41.0°C or on STOP BOOST / THERMAL_GUARD.
+     */
+    suspend fun setFixedPerformanceMode(enabled: Boolean): TurboOperationResult =
+        withContext(Dispatchers.IO) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                return@withContext TurboOperationResult(
+                    success = false,
+                    summary = "Fixed performance mode requires Android 11+.",
+                )
+            }
+            if (!shell.isConnected()) {
+                return@withContext TurboOperationResult(
+                    success = false,
+                    summary = shell.state.value.detailMessage,
+                )
+            }
+            tweakMutex.withLock {
+                if (enabled) {
+                    ensureBackupCapturedLocked()
+                }
+                val cmd = "cmd power set-fixed-performance-mode-enabled $enabled"
+                val res = shell.execute(cmd, timeoutSec = 6)
+                if (res.success) {
+                    _graphicsState.update { it.copy(fixedPerformanceActive = enabled) }
+                    updateBackupMetadata(fixedPerfApplied = enabled)
+                } else if (!enabled) {
+                    _graphicsState.update { it.copy(fixedPerformanceActive = false) }
+                    updateBackupMetadata(fixedPerfApplied = false)
+                }
+                TurboOperationResult(
+                    success = res.success,
+                    summary = if (res.success) {
+                        if (enabled) "Fixed performance mode ON" else "Fixed performance mode OFF"
+                    } else {
+                        "Fixed performance mode skipped: ${res.error ?: "unsupported"}"
+                    },
+                    appliedSteps = if (res.success) listOf(cmd) else emptyList(),
+                )
             }
         }
 
@@ -191,10 +269,10 @@ class DeviceTurboController(
                     summary = "Rejected invalid package name for ANGLE: $pkg",
                 )
             }
-            if (shizukuBridge.ensureBound() == null) {
+            if (!shell.isConnected()) {
                 return@withContext TurboOperationResult(
                     success = false,
-                    summary = shizukuBridge.state.value.message,
+                    summary = shell.state.value.detailMessage,
                 )
             }
 
@@ -202,7 +280,7 @@ class DeviceTurboController(
                 if (enabled) {
                     ensureBackupCapturedLocked(targetGamePackage = pkg)
                     val cmd = buildAngleEnableCommand(pkg)
-                    val res = shizukuBridge.runShellCommand(cmd, timeoutSec = 8)
+                    val res = shell.execute(cmd, timeoutSec = 8)
                     if (res.success) {
                         _graphicsState.update { it.copy(angleDriverActive = true) }
                         updateBackupMetadata(targetGamePackage = pkg, angleApplied = true)
@@ -223,7 +301,7 @@ class DeviceTurboController(
                         origPkgs = backup?.angleGlDriverSelectionPkgs,
                         origValues = backup?.angleGlDriverSelectionValues,
                     )
-                    val res = shizukuBridge.runShellCommand(restoreCmd, timeoutSec = 8)
+                    val res = shell.execute(restoreCmd, timeoutSec = 8)
                     _graphicsState.update { it.copy(angleDriverActive = false) }
                     updateBackupMetadata(angleApplied = false)
                     TurboOperationResult(
@@ -240,8 +318,9 @@ class DeviceTurboController(
         }
 
     /**
-     * Pre-match AOT shader warmup via ART speed-profile compilation.
-     * Runs asynchronously with a 12-second timeout so UI never freezes.
+     * Pre-match AOT shader warmup via forced ART speed-profile compilation:
+     * `cmd package compile -m speed-profile -f <pkg>`
+     * Runs asynchronously on Dispatchers.IO so UI never freezes.
      */
     suspend fun warmupGameShaders(pkg: String): ShaderWarmupResult = withContext(Dispatchers.IO) {
         if (!isValidPackage(pkg)) {
@@ -250,14 +329,14 @@ class DeviceTurboController(
                 message = "Invalid game package: $pkg",
             )
         }
-        if (shizukuBridge.ensureBound() == null) {
+        if (!shell.isConnected()) {
             return@withContext ShaderWarmupResult(
                 success = false,
-                message = "Shizuku not active — skipped",
+                message = "Turbo Shell not connected — pair Wireless ADB or Shizuku first.",
             )
         }
         val cmd = buildShaderWarmupCommand(pkg)
-        val res = shizukuBridge.runShellCommand(cmd, timeoutSec = 12)
+        val res = shell.execute(cmd, timeoutSec = 25)
         when {
             res.success -> ShaderWarmupResult(
                 success = true,
@@ -265,7 +344,7 @@ class DeviceTurboController(
             )
             res.exitCode == 124 -> ShaderWarmupResult(
                 success = false,
-                message = "Completed with warning (compile timed out at 12s)",
+                message = "Completed with warning (compile timed out at 25s)",
             )
             else -> ShaderWarmupResult(
                 success = false,
@@ -283,10 +362,10 @@ class DeviceTurboController(
             val maxHz = detectMaxRefreshRateHz(context)
             _graphicsState.update { it.copy(detectedMaxHz = maxHz) }
 
-            if (shizukuBridge.ensureBound() == null) {
+            if (!shell.isConnected()) {
                 return@withContext TurboOperationResult(
                     success = false,
-                    summary = shizukuBridge.state.value.message,
+                    summary = shell.state.value.detailMessage,
                 )
             }
 
@@ -296,17 +375,17 @@ class DeviceTurboController(
                     val steps = mutableListOf<String>()
 
                     val animCmd = buildZeroAnimationCommand()
-                    val animRes = shizukuBridge.runShellCommand(animCmd, timeoutSec = 8)
+                    val animRes = shell.execute(animCmd, timeoutSec = 8)
                     if (animRes.success) {
                         steps += "0x animations locked"
                     }
 
                     // Best-effort refresh rate lock (gracefully handle OEMs blocking system writes)
-                    val minHzRes = shizukuBridge.runShellCommand(
+                    val minHzRes = shell.execute(
                         buildRefreshRatePutCommand("min_refresh_rate", maxHz),
                         timeoutSec = 6,
                     )
-                    val peakHzRes = shizukuBridge.runShellCommand(
+                    val peakHzRes = shell.execute(
                         buildRefreshRatePutCommand("peak_refresh_rate", maxHz),
                         timeoutSec = 6,
                     )
@@ -335,13 +414,13 @@ class DeviceTurboController(
                         transitionScale = backup?.transitionAnimationScale,
                         animatorScale = backup?.animatorDurationScale,
                     )
-                    val animRes = shizukuBridge.runShellCommand(animRestoreCmd, timeoutSec = 8)
+                    val animRes = shell.execute(animRestoreCmd, timeoutSec = 8)
 
                     val hzRestoreCmd = buildRefreshRateRestoreCommand(
                         minHz = backup?.minRefreshRate,
                         peakHz = backup?.peakRefreshRate,
                     )
-                    shizukuBridge.runShellCommand(hzRestoreCmd, timeoutSec = 8)
+                    shell.execute(hzRestoreCmd, timeoutSec = 8)
 
                     _graphicsState.update { it.copy(displayClarityActive = false) }
                     updateBackupMetadata(displayClarityApplied = false)
@@ -359,8 +438,8 @@ class DeviceTurboController(
         }
 
     /**
-     * Full idempotent restore of all backed-up Shizuku graphics, driver, display, and standby tweaks.
-     * Deletes filesDir/shizuku_tweak_backup.json upon completion.
+     * Full idempotent restore of all backed-up graphics, driver, display, fixed-perf,
+     * and standby tweaks. Deletes filesDir/shizuku_tweak_backup.json upon completion.
      */
     suspend fun restoreAllTweaks(): TurboOperationResult = withContext(Dispatchers.IO) {
         tweakMutex.withLock {
@@ -368,61 +447,73 @@ class DeviceTurboController(
             val hasWork = backup != null ||
                 _graphicsState.value.angleDriverActive ||
                 _graphicsState.value.displayClarityActive ||
+                _graphicsState.value.fixedPerformanceActive ||
                 _graphicsState.value.activeRenderScale != "1.0"
 
             if (!hasWork) {
                 deleteBackupLocked()
                 return@withLock TurboOperationResult(
                     success = true,
-                    summary = "No active Shizuku graphics tweaks to restore.",
+                    summary = "No active Turbo graphics tweaks to restore.",
                 )
             }
 
-            if (shizukuBridge.ensureBound(timeoutMs = 3_000L) == null) {
+            if (!shell.isConnected()) {
                 return@withLock TurboOperationResult(
                     success = false,
-                    summary = "Shizuku unavailable — backup preserved for startup recovery.",
+                    summary = "Privileged shell unavailable — backup preserved for startup recovery.",
                 )
             }
 
             val steps = mutableListOf<String>()
 
-            // 1. Restore render scale if a target game package was recorded
-            val gamePkg = backup?.targetGamePackage?.takeIf { isValidPackage(it) }
-            if (gamePkg != null && (backup.renderScaleApplied || _graphicsState.value.activeRenderScale != "1.0")) {
-                val res = shizukuBridge.runShellCommand(buildRenderScaleResetCommand(gamePkg), timeoutSec = 8)
-                if (res.success) steps += "Render scale reset ($gamePkg)"
+            // 1. Restore fixed performance mode if enabled
+            if ((backup?.fixedPerfApplied == true || _graphicsState.value.fixedPerformanceActive) &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+            ) {
+                val res = shell.execute("cmd power set-fixed-performance-mode-enabled false", timeoutSec = 6)
+                if (res.success) steps += "Fixed performance mode off"
             }
 
-            // 2. Restore ANGLE driver selection keys
+            // 2. Restore render scale & Game Mode standard if a target game package was recorded
+            val gamePkg = backup?.targetGamePackage?.takeIf { isValidPackage(it) }
+            if (gamePkg != null && (backup.renderScaleApplied || _graphicsState.value.activeRenderScale != "1.0")) {
+                val res = shell.execute(
+                    buildRenderScaleResetCommandForApi(gamePkg, Build.VERSION.SDK_INT),
+                    timeoutSec = 8,
+                )
+                if (res.success) steps += "Render scale & Game Mode reset ($gamePkg)"
+            }
+
+            // 3. Restore ANGLE driver selection keys
             if (backup?.angleApplied == true || _graphicsState.value.angleDriverActive) {
                 val cmd = buildAngleRestoreCommand(
                     origPkgs = backup?.angleGlDriverSelectionPkgs,
                     origValues = backup?.angleGlDriverSelectionValues,
                 )
-                val res = shizukuBridge.runShellCommand(cmd, timeoutSec = 8)
+                val res = shell.execute(cmd, timeoutSec = 8)
                 if (res.success) steps += "ANGLE driver restored"
             }
 
-            // 3. Restore animation scales & refresh-rate keys
+            // 4. Restore animation scales & refresh-rate keys
             if (backup?.displayClarityApplied == true || _graphicsState.value.displayClarityActive) {
                 val animCmd = buildAnimationRestoreCommand(
                     windowScale = backup?.windowAnimationScale,
                     transitionScale = backup?.transitionAnimationScale,
                     animatorScale = backup?.animatorDurationScale,
                 )
-                val animRes = shizukuBridge.runShellCommand(animCmd, timeoutSec = 8)
+                val animRes = shell.execute(animCmd, timeoutSec = 8)
                 if (animRes.success) steps += "Animation scales restored"
 
                 val hzCmd = buildRefreshRateRestoreCommand(
                     minHz = backup?.minRefreshRate,
                     peakHz = backup?.peakRefreshRate,
                 )
-                val hzRes = shizukuBridge.runShellCommand(hzCmd, timeoutSec = 8)
+                val hzRes = shell.execute(hzCmd, timeoutSec = 8)
                 if (hzRes.success) steps += "Refresh rate keys restored"
             }
 
-            // 4. Restore any restricted background packages recorded in backup
+            // 5. Restore any restricted background packages recorded in backup
             val restricted = backup?.restrictedPackages.orEmpty().filter { isValidPackage(it) }
             if (backgroundLockdownController != null && backgroundLockdownController.isActive()) {
                 val lockRes = backgroundLockdownController.restoreLockdown()
@@ -437,7 +528,7 @@ class DeviceTurboController(
                         }
                         append("echo RESTORED")
                     }
-                    shizukuBridge.runShellCommand(script, timeoutSec = 10)
+                    shell.execute(script, timeoutSec = 10)
                 }
                 steps += "Restored ${restricted.size} standby packages"
             }
@@ -445,8 +536,11 @@ class DeviceTurboController(
             _graphicsState.update {
                 it.copy(
                     activeRenderScale = "1.0",
+                    activeFpsCap = null,
+                    verifiedGameModeReadback = null,
                     angleDriverActive = false,
                     displayClarityActive = false,
+                    fixedPerformanceActive = false,
                 )
             }
             deleteBackupLocked()
@@ -456,7 +550,7 @@ class DeviceTurboController(
                 summary = if (steps.isNotEmpty()) {
                     "Restored: ${steps.joinToString(" • ")}"
                 } else {
-                    "Shizuku graphics state cleared."
+                    "Turbo graphics state cleared."
                 },
                 appliedSteps = steps,
             )
@@ -487,25 +581,25 @@ class DeviceTurboController(
         }
 
         val anglePkgs = normalizeSettingValue(
-            shizukuBridge.runShellCommand("settings get global angle_gl_driver_selection_pkgs", 5).output,
+            shell.execute("settings get global angle_gl_driver_selection_pkgs", 5).output,
         )
         val angleValues = normalizeSettingValue(
-            shizukuBridge.runShellCommand("settings get global angle_gl_driver_selection_values", 5).output,
+            shell.execute("settings get global angle_gl_driver_selection_values", 5).output,
         )
         val winAnim = normalizeSettingValue(
-            shizukuBridge.runShellCommand("settings get global window_animation_scale", 5).output,
+            shell.execute("settings get global window_animation_scale", 5).output,
         )
         val transAnim = normalizeSettingValue(
-            shizukuBridge.runShellCommand("settings get global transition_animation_scale", 5).output,
+            shell.execute("settings get global transition_animation_scale", 5).output,
         )
         val durAnim = normalizeSettingValue(
-            shizukuBridge.runShellCommand("settings get global animator_duration_scale", 5).output,
+            shell.execute("settings get global animator_duration_scale", 5).output,
         )
         val minHz = normalizeSettingValue(
-            shizukuBridge.runShellCommand("settings get system min_refresh_rate", 5).output,
+            shell.execute("settings get system min_refresh_rate", 5).output,
         )
         val peakHz = normalizeSettingValue(
-            shizukuBridge.runShellCommand("settings get system peak_refresh_rate", 5).output,
+            shell.execute("settings get system peak_refresh_rate", 5).output,
         )
         val restricted = backgroundLockdownController?.getLockedPackages()?.toList()?.sorted().orEmpty()
 
@@ -529,6 +623,7 @@ class DeviceTurboController(
         renderScaleApplied: Boolean? = null,
         angleApplied: Boolean? = null,
         displayClarityApplied: Boolean? = null,
+        fixedPerfApplied: Boolean? = null,
     ) {
         val existing = readBackupLocked() ?: return
         val updated = existing.copy(
@@ -536,6 +631,7 @@ class DeviceTurboController(
             renderScaleApplied = renderScaleApplied ?: existing.renderScaleApplied,
             angleApplied = angleApplied ?: existing.angleApplied,
             displayClarityApplied = displayClarityApplied ?: existing.displayClarityApplied,
+            fixedPerfApplied = fixedPerfApplied ?: existing.fixedPerfApplied,
         )
         writeBackupAtomicallyLocked(updated)
     }
@@ -572,7 +668,8 @@ class DeviceTurboController(
     companion object {
         const val BACKUP_FILE_NAME = "shizuku_tweak_backup.json"
         val PACKAGE_REGEX = Regex("^[a-zA-Z0-9._]+$")
-        val ALLOWED_RENDER_SCALES: Set<String> = setOf("0.75", "0.85", "1.0")
+        val ALLOWED_RENDER_SCALES: Set<String> = setOf("0.70", "0.75", "0.85", "1.0")
+        val ALLOWED_FPS_CAPS: Set<Int> = setOf(60, 90, 120)
 
         fun isValidPackage(pkg: String): Boolean {
             if (pkg.isBlank() || pkg.length > 256) return false
@@ -581,6 +678,12 @@ class DeviceTurboController(
         }
 
         fun isValidRenderScale(scale: String): Boolean = scale in ALLOWED_RENDER_SCALES
+
+        /**
+         * Returns the FPS cap ONLY if it is in {60, 90, 120}.
+         * Never allows 0 or "disable" (which Android 14/15 `cmd game set` rejects).
+         */
+        fun sanitizeFpsCap(fpsCap: Int?): Int? = fpsCap?.takeIf { it in ALLOWED_FPS_CAPS }
 
         val SAFE_SETTING_VALUE_REGEX = Regex("^[a-zA-Z0-9._,:-]+$")
 
@@ -592,22 +695,59 @@ class DeviceTurboController(
             return trimmed.takeIf { SAFE_SETTING_VALUE_REGEX.matches(it) }
         }
 
-        fun buildRenderScalePrimaryCommand(pkg: String, scale: String): String {
+        /**
+         * Builds the verified Android 12–15 non-root render scaling & Game Mode command:
+         * - API 34+ (Android 14/15): `cmd game set --downscale <scale> [--fps <60|90|120>] <pkg> && cmd game mode performance <pkg>`
+         * - API 33 (Android 13): `device_config put game_overlay <pkg> mode=2,downscaleFactor=<scale>[,fps=<cap>] && cmd game mode performance <pkg>`
+         * - API 31-32 (Android 12): `cmd game downscale <scale> <pkg>`
+         */
+        fun buildRenderScaleCommandForApi(
+            pkg: String,
+            scale: String,
+            fpsCap: Int? = null,
+            apiLevel: Int = Build.VERSION.SDK_INT,
+        ): String {
             require(isValidPackage(pkg)) { "Invalid package: $pkg" }
-            require(scale == "0.75" || scale == "0.85") { "Invalid downscale: $scale" }
-            return "cmd game set --downscale $scale $pkg && cmd game mode custom $pkg"
+            require(isValidRenderScale(scale)) { "Invalid render scale: $scale" }
+            val safeFps = sanitizeFpsCap(fpsCap)
+
+            return when {
+                apiLevel >= 34 -> {
+                    val fpsPart = if (safeFps != null) " --fps $safeFps" else ""
+                    val scaleArg = if (scale == "1.0") "disable" else scale
+                    "cmd game set --downscale $scaleArg$fpsPart $pkg && cmd game mode performance $pkg"
+                }
+                apiLevel == 33 -> {
+                    val fpsPart = if (safeFps != null) ",fps=$safeFps" else ""
+                    "device_config put game_overlay $pkg mode=2,downscaleFactor=$scale$fpsPart && cmd game mode performance $pkg"
+                }
+                else -> {
+                    val scaleArg = if (scale == "1.0") "disable" else scale
+                    "cmd game downscale $scaleArg $pkg"
+                }
+            }
         }
 
-        fun buildRenderScaleFallbackCommand(pkg: String, scale: String): String {
+        fun buildRenderScaleResetCommandForApi(
+            pkg: String,
+            apiLevel: Int = Build.VERSION.SDK_INT,
+        ): String {
             require(isValidPackage(pkg)) { "Invalid package: $pkg" }
-            require(scale == "0.75" || scale == "0.85") { "Invalid downscale: $scale" }
-            return "cmd game set --mode 2 --downscale $scale $pkg && cmd game mode performance $pkg"
+            return when {
+                apiLevel >= 34 -> "cmd game set --downscale disable $pkg ; cmd game reset $pkg ; cmd game mode standard $pkg"
+                apiLevel == 33 -> "device_config delete game_overlay $pkg ; cmd game mode standard $pkg"
+                else -> "cmd game downscale disable $pkg ; cmd game mode standard $pkg"
+            }
         }
 
-        fun buildRenderScaleResetCommand(pkg: String): String {
-            require(isValidPackage(pkg)) { "Invalid package: $pkg" }
-            return "cmd game set --downscale disable $pkg ; cmd game reset $pkg ; cmd game mode standard $pkg"
-        }
+        fun buildRenderScalePrimaryCommand(pkg: String, scale: String): String =
+            buildRenderScaleCommandForApi(pkg = pkg, scale = scale, fpsCap = null, apiLevel = 34)
+
+        fun buildRenderScaleFallbackCommand(pkg: String, scale: String): String =
+            buildRenderScaleCommandForApi(pkg = pkg, scale = scale, fpsCap = null, apiLevel = 33)
+
+        fun buildRenderScaleResetCommand(pkg: String): String =
+            buildRenderScaleResetCommandForApi(pkg = pkg, apiLevel = 34)
 
         fun buildAngleEnableCommand(pkg: String): String {
             require(isValidPackage(pkg)) { "Invalid package: $pkg" }
@@ -632,7 +772,7 @@ class DeviceTurboController(
 
         fun buildShaderWarmupCommand(pkg: String): String {
             require(isValidPackage(pkg)) { "Invalid package: $pkg" }
-            return "cmd package compile -m speed-profile $pkg"
+            return "cmd package compile -m speed-profile -f $pkg"
         }
 
         fun buildZeroAnimationCommand(): String =

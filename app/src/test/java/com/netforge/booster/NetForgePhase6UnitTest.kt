@@ -18,7 +18,8 @@ class NetForgePhase6UnitTest {
 
     @Test
     fun renderScaleWhitelistAndPackageValidation_acceptsSafeValuesAndRejectsInjection() {
-        // Strict render scale whitelist
+        // Strict render scale whitelist (V2 includes 0.70x Max FPS)
+        assertTrue(DeviceTurboController.isValidRenderScale("0.70"))
         assertTrue(DeviceTurboController.isValidRenderScale("0.75"))
         assertTrue(DeviceTurboController.isValidRenderScale("0.85"))
         assertTrue(DeviceTurboController.isValidRenderScale("1.0"))
@@ -37,14 +38,14 @@ class NetForgePhase6UnitTest {
         assertFalse(DeviceTurboController.isValidPackage(""))
         assertFalse(DeviceTurboController.isValidPackage("..invalid"))
 
-        // Primary Android 14/15, fallback Android 12/13, and reset commands
+        // Primary Android 14/15, fallback Android 13, and reset commands
         val pkg = "com.activision.callofduty.shooter"
         assertEquals(
-            "cmd game set --downscale 0.85 $pkg && cmd game mode custom $pkg",
+            "cmd game set --downscale 0.85 $pkg && cmd game mode performance $pkg",
             DeviceTurboController.buildRenderScalePrimaryCommand(pkg, "0.85"),
         )
         assertEquals(
-            "cmd game set --mode 2 --downscale 0.75 $pkg && cmd game mode performance $pkg",
+            "device_config put game_overlay $pkg mode=2,downscaleFactor=0.75 && cmd game mode performance $pkg",
             DeviceTurboController.buildRenderScaleFallbackCommand(pkg, "0.75"),
         )
         assertEquals(

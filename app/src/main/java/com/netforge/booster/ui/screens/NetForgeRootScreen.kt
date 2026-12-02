@@ -32,6 +32,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.netforge.booster.net.NetworkMode
 import com.netforge.booster.net.ScannedEndpoint
 import com.netforge.booster.ui.InstalledAppInfo
 import com.netforge.booster.ui.NetForgeUiState
@@ -51,10 +52,14 @@ enum class NetForgeTab(val label: String, val icon: ImageVector) {
 @Composable
 fun NetForgeRootScreen(
     uiState: NetForgeUiState,
+    onSelectNetworkMode: (NetworkMode) -> Unit,
+    onForceWarpAnyway: () -> Unit,
+    onDismissDetourWarning: () -> Unit,
     onSelectPowerMode: (PowerMode) -> Unit,
     onToggleBoost: () -> Unit,
     onLaunchGame: () -> Unit,
     onPanicSwap: () -> Unit,
+    onPurgeAndRefresh: () -> Unit,
     onScanRoutes: () -> Unit,
     onSelectRoute: (ScannedEndpoint) -> Unit,
     onToggleGpuRelief: (Boolean) -> Unit,
@@ -68,8 +73,12 @@ fun NetForgeRootScreen(
     onLoadApps: suspend () -> List<InstalledAppInfo>,
     onSaveAndTestAi: (String, String) -> Unit,
     onSelectTargetGame: (String, String) -> Unit,
+    onToggleFirewallWhitelist: (String) -> Unit,
+    onStartWirelessAdbPairing: () -> Unit,
+    onReconnectWirelessAdb: () -> Unit,
     onRequestShizukuPermission: () -> Unit,
     onSelectGpuDownscale: (String) -> Unit,
+    onSelectFpsCap: (Int?) -> Unit,
     onToggleAngleDriver: (Boolean) -> Unit,
     onToggleDisplayClarityLock: (Boolean) -> Unit,
     onWarmupGameShaders: () -> Unit,
@@ -94,12 +103,18 @@ fun NetForgeRootScreen(
             NetForgeTab.HOME -> HomeScreen(
                 uiState = uiState,
                 contentPadding = innerPadding,
+                onSelectNetworkMode = onSelectNetworkMode,
+                onForceWarpAnyway = onForceWarpAnyway,
+                onDismissDetourWarning = onDismissDetourWarning,
                 onSelectPowerMode = onSelectPowerMode,
                 onToggleBoost = onToggleBoost,
                 onLaunchGame = onLaunchGame,
                 onPanicSwap = onPanicSwap,
+                onPurgeAndRefresh = onPurgeAndRefresh,
                 onScanRoutes = onScanRoutes,
                 onSelectRoute = onSelectRoute,
+                onStartWirelessAdbPairing = onStartWirelessAdbPairing,
+                onReconnectWirelessAdb = onReconnectWirelessAdb,
                 onToggleGpuRelief = onToggleGpuRelief,
                 onToggleRadioLock = onToggleRadioLock,
                 onOpenRadioInfo = onOpenRadioInfo,
@@ -121,8 +136,12 @@ fun NetForgeRootScreen(
                 onLoadApps = onLoadApps,
                 onSaveAndTestAi = onSaveAndTestAi,
                 onSelectTargetGame = onSelectTargetGame,
+                onToggleFirewallWhitelist = onToggleFirewallWhitelist,
+                onStartWirelessAdbPairing = onStartWirelessAdbPairing,
+                onReconnectWirelessAdb = onReconnectWirelessAdb,
                 onRequestShizukuPermission = onRequestShizukuPermission,
                 onSelectGpuDownscale = onSelectGpuDownscale,
+                onSelectFpsCap = onSelectFpsCap,
                 onToggleAngleDriver = onToggleAngleDriver,
                 onToggleDisplayClarityLock = onToggleDisplayClarityLock,
                 onWarmupGameShaders = onWarmupGameShaders,

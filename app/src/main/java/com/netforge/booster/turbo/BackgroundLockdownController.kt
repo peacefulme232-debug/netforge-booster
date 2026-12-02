@@ -19,7 +19,7 @@ data class LockdownResult(
  */
 class BackgroundLockdownController(
     private val context: Context,
-    private val shizuku: ShizukuBridge = ShizukuBridge.getInstance(),
+    private val shell: PrivilegedShellExecutor,
 ) {
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
@@ -28,16 +28,51 @@ class BackgroundLockdownController(
 
     fun isActive(): Boolean = getLockedPackages().isNotEmpty()
 
+    /**
+     * Safe background RAM relief for 4GB devices (e.g. Tecno Spark 40):
+     * kills killable background processes and runs idle maintenance without
+     * touching NetForge or the foreground target game.
+     */
+    suspend fun purgeBackgroundRam(): TurboOperationResult {
+        if (!shell.isConnected()) {
+            return TurboOperationResult(
+                success = false,
+                summary = shell.state.value.detailMessage,
+            )
+        }
+        val cmd = "am kill-all && cmd activity idle-maintenance"
+        val res = shell.execute(cmd, timeoutSec = 10)
+        return if (res.success) {
+            TurboOperationResult(
+                success = true,
+                summary = "Background RAM purged (am kill-all + idle-maintenance).",
+                appliedSteps = listOf(cmd),
+            )
+        } else {
+            // Try am kill-all alone if idle-maintenance isn't supported on OEM
+            val fallback = shell.execute("am kill-all", timeoutSec = 8)
+            TurboOperationResult(
+                success = fallback.success,
+                summary = if (fallback.success) {
+                    "Background RAM purged (am kill-all)."
+                } else {
+                    "RAM purge skipped: ${fallback.error ?: res.error ?: "shell error"}"
+                },
+                appliedSteps = if (fallback.success) listOf("am kill-all") else emptyList(),
+            )
+        }
+    }
+
     suspend fun engageLockdown(
         protectedGamePackages: Set<String> = emptySet(),
         forceStopBackground: Boolean = true,
         maxTargets: Int = DEFAULT_MAX_TARGETS,
     ): LockdownResult {
-        if (shizuku.ensureBound() == null) {
+        if (!shell.isConnected()) {
             return LockdownResult(
                 success = false,
                 lockedPackages = getLockedPackages().toList(),
-                summary = shizuku.state.value.message,
+                summary = shell.state.value.detailMessage,
             )
         }
 
@@ -72,7 +107,7 @@ class BackgroundLockdownController(
                 }
                 append("echo OK")
             }
-            val res = shizuku.execute(script, timeoutSec = 12)
+            val res = shell.execute(script, timeoutSec = 12)
             if (res.success || res.output.contains("OK")) {
                 locked.addAll(chunk)
             }
@@ -87,7 +122,7 @@ class BackgroundLockdownController(
             summary = if (locked.isNotEmpty()) {
                 "Background Lockdown ON: ${locked.size} apps restricted (bucket=$bucketName)"
             } else {
-                "Background Lockdown failed to apply via Shizuku."
+                "Background Lockdown failed to apply via privileged shell."
             },
         )
     }
@@ -102,11 +137,11 @@ class BackgroundLockdownController(
             )
         }
 
-        if (shizuku.ensureBound() == null) {
+        if (!shell.isConnected()) {
             return LockdownResult(
                 success = false,
                 lockedPackages = previouslyLocked.toList(),
-                summary = shizuku.state.value.message,
+                summary = shell.state.value.detailMessage,
             )
         }
 
@@ -120,7 +155,7 @@ class BackgroundLockdownController(
                 }
                 append("echo RESTORED")
             }
-            shizuku.execute(script, timeoutSec = 12)
+            shell.execute(script, timeoutSec = 12)
         }
 
         prefs.edit().remove(KEY_LOCKED_PACKAGES).apply()

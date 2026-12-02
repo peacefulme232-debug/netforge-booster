@@ -32,8 +32,8 @@ class NetForgePhase4UnitTest {
         assertEquals(MatchPhase.IN_MATCH, sm.phase)
         assertEquals(20, sm.liveMatchSeconds)
 
-        // Brief 3-second dip below 1,500 B/s should NOT end the match
-        repeat(3) {
+        // Brief 20-second loading screen / killcam dip below 1,500 B/s should NOT end the match
+        repeat(20) {
             assertEquals(HeartbeatTransition.NONE, sm.onTick(500L))
             assertEquals(MatchPhase.IN_MATCH, sm.phase)
         }
@@ -41,13 +41,13 @@ class NetForgePhase4UnitTest {
         assertEquals(HeartbeatTransition.NONE, sm.onTick(5_000L))
         assertEquals(MatchPhase.IN_MATCH, sm.phase)
 
-        // 5 consecutive low seconds still stay in IN_MATCH
-        repeat(5) {
+        // 44 consecutive low seconds still stay in IN_MATCH
+        repeat(44) {
             assertEquals(HeartbeatTransition.NONE, sm.onTick(1_200L))
             assertEquals(MatchPhase.IN_MATCH, sm.phase)
         }
 
-        // 6th consecutive low second triggers MATCH_ENDED -> ANALYZING
+        // 45th consecutive low second triggers MATCH_ENDED -> ANALYZING
         assertEquals(HeartbeatTransition.MATCH_ENDED, sm.onTick(1_499L))
         assertEquals(MatchPhase.ANALYZING, sm.phase)
 

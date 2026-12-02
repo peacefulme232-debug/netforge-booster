@@ -34,7 +34,7 @@ enum class CellularRadioMode(
  */
 class CellularRadioController(
     context: Context,
-    private val shizuku: ShizukuBridge = ShizukuBridge.getInstance(),
+    private val shell: PrivilegedShellExecutor,
 ) {
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
@@ -48,27 +48,27 @@ class CellularRadioController(
             return restoreDefaults()
         }
 
-        if (shizuku.ensureBound() == null) {
+        if (!shell.isConnected()) {
             return TurboOperationResult(
                 success = false,
-                summary = shizuku.state.value.message,
+                summary = shell.state.value.detailMessage,
             )
         }
 
         // Backup originals once before changing radio settings.
         if (!prefs.getBoolean(KEY_HAS_BACKUP, false)) {
             val origMode = parseNetworkModeSetting(
-                shizuku.execute("settings get global preferred_network_mode").output,
+                shell.execute("settings get global preferred_network_mode").output,
             )
             val origMode1 = parseNetworkModeSetting(
-                shizuku.execute("settings get global preferred_network_mode1").output,
+                shell.execute("settings get global preferred_network_mode1").output,
             )
             val origBleScan = parseBinarySetting(
-                shizuku.execute("settings get global ble_scan_always_enabled").output,
+                shell.execute("settings get global ble_scan_always_enabled").output,
                 defaultVal = "1",
             )
             val origWifiScan = parseBinarySetting(
-                shizuku.execute("settings get global wifi_scan_always_enabled").output,
+                shell.execute("settings get global wifi_scan_always_enabled").output,
                 defaultVal = "1",
             )
             prefs.edit()
@@ -84,13 +84,13 @@ class CellularRadioController(
         val applied = mutableListOf<String>()
 
         val radioCmd = buildRadioLockCommand(modeCode)
-        val radioRes = shizuku.execute(radioCmd)
+        val radioRes = shell.execute(radioCmd)
         if (radioRes.success) {
             applied += "preferred_network_mode=$modeCode"
         }
 
         // Disable background BLE/Wi-Fi scan bursts that cause shared-antenna RF jitter.
-        val scanRes = shizuku.execute(
+        val scanRes = shell.execute(
             "settings put global ble_scan_always_enabled 0 && settings put global wifi_scan_always_enabled 0",
         )
         if (scanRes.success) {
@@ -113,10 +113,10 @@ class CellularRadioController(
     }
 
     suspend fun restoreDefaults(): TurboOperationResult {
-        if (shizuku.ensureBound() == null) {
+        if (!shell.isConnected()) {
             return TurboOperationResult(
                 success = false,
-                summary = shizuku.state.value.message,
+                summary = shell.state.value.detailMessage,
             )
         }
 
@@ -138,7 +138,7 @@ class CellularRadioController(
             append("echo RESTORED")
         }
 
-        val res = shizuku.execute(cmd)
+        val res = shell.execute(cmd)
         if (res.success || res.output.contains("RESTORED")) {
             steps += "Restored preferred_network_mode & RF scan defaults"
         }

@@ -24,25 +24,28 @@ data class TurboOperationResult(
  */
 class GpuReliefController(
     context: Context,
-    private val shizuku: ShizukuBridge = ShizukuBridge.getInstance(),
+    private val shell: PrivilegedShellExecutor,
 ) {
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     fun isActive(): Boolean = prefs.getBoolean(KEY_ACTIVE, false)
 
-    suspend fun enableGpuRelief(targetGamePackage: String? = null): TurboOperationResult {
-        if (shizuku.ensureBound() == null) {
+    suspend fun enableGpuRelief(
+        targetGamePackage: String? = null,
+        allowFixedPerformanceMode: Boolean = false,
+    ): TurboOperationResult {
+        if (!shell.isConnected()) {
             return TurboOperationResult(
                 success = false,
-                summary = shizuku.state.value.message,
+                summary = shell.state.value.detailMessage,
             )
         }
 
         // Snapshot originals only if not already active so repeated enables don't overwrite defaults.
         if (!isActive()) {
-            val origWin = parseSettingFloat(shizuku.execute("settings get global window_animation_scale").output)
-            val origTrans = parseSettingFloat(shizuku.execute("settings get global transition_animation_scale").output)
-            val origAnim = parseSettingFloat(shizuku.execute("settings get global animator_duration_scale").output)
+            val origWin = parseSettingFloat(shell.execute("settings get global window_animation_scale").output)
+            val origTrans = parseSettingFloat(shell.execute("settings get global transition_animation_scale").output)
+            val origAnim = parseSettingFloat(shell.execute("settings get global animator_duration_scale").output)
             prefs.edit()
                 .putString(KEY_ORIG_WINDOW_SCALE, origWin)
                 .putString(KEY_ORIG_TRANSITION_SCALE, origTrans)
@@ -57,14 +60,14 @@ class GpuReliefController(
             append("settings put global transition_animation_scale 0.0 && ")
             append("settings put global animator_duration_scale 0.5")
         }
-        val animRes = shizuku.execute(animCmd)
+        val animRes = shell.execute(animCmd)
         if (animRes.success) {
             applied += "Animation scales reduced (0.0 / 0.0 / 0.5)"
         }
 
-        // Best-effort fixed performance mode (Android 11+ / supported OEMs)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val perfRes = shizuku.execute("cmd power set-fixed-performance-mode-enabled true")
+        // Fixed performance mode only when thermally safe (< 40.5°C)
+        if (allowFixedPerformanceMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val perfRes = shell.execute("cmd power set-fixed-performance-mode-enabled true")
             if (perfRes.success) {
                 applied += "Fixed performance mode enabled"
             }
@@ -73,7 +76,7 @@ class GpuReliefController(
         // Best-effort Game Mode performance profile (Android 12+)
         val sanitizedPkg = targetGamePackage?.takeIf { BackgroundLockdownController.isValidPackageName(it) }
         if (sanitizedPkg != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val gameRes = shizuku.execute("cmd game mode performance $sanitizedPkg")
+            val gameRes = shell.execute("cmd game mode performance $sanitizedPkg")
             if (gameRes.success) {
                 applied += "Game Mode -> performance ($sanitizedPkg)"
                 prefs.edit().putString(KEY_LAST_GAME_PKG, sanitizedPkg).apply()
@@ -96,10 +99,10 @@ class GpuReliefController(
     }
 
     suspend fun restoreGpuRelief(targetGamePackage: String? = null): TurboOperationResult {
-        if (shizuku.ensureBound() == null) {
+        if (!shell.isConnected()) {
             return TurboOperationResult(
                 success = false,
-                summary = shizuku.state.value.message,
+                summary = shell.state.value.detailMessage,
             )
         }
 
@@ -112,7 +115,7 @@ class GpuReliefController(
             append("settings put global transition_animation_scale $origTrans && ")
             append("settings put global animator_duration_scale $origAnim")
         }
-        val animRes = shizuku.execute(restoreCmd)
+        val animRes = shell.execute(restoreCmd)
 
         val steps = mutableListOf<String>()
         if (animRes.success) {
@@ -120,7 +123,7 @@ class GpuReliefController(
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val perfRes = shizuku.execute("cmd power set-fixed-performance-mode-enabled false")
+            val perfRes = shell.execute("cmd power set-fixed-performance-mode-enabled false")
             if (perfRes.success) {
                 steps += "Fixed performance mode off"
             }
@@ -129,7 +132,7 @@ class GpuReliefController(
         val gamePkg = (targetGamePackage ?: prefs.getString(KEY_LAST_GAME_PKG, null))
             ?.takeIf { BackgroundLockdownController.isValidPackageName(it) }
         if (gamePkg != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val gameRes = shizuku.execute("cmd game mode standard $gamePkg")
+            val gameRes = shell.execute("cmd game mode standard $gamePkg")
             if (gameRes.success) {
                 steps += "Game Mode -> standard ($gamePkg)"
             }
@@ -167,10 +170,10 @@ class GpuReliefController(
                 summary = "Unsupported GPU downscale value: $scale",
             )
         }
-        if (shizuku.ensureBound() == null) {
+        if (!shell.isConnected()) {
             return TurboOperationResult(
                 success = false,
-                summary = shizuku.state.value.message,
+                summary = shell.state.value.detailMessage,
             )
         }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
@@ -179,9 +182,12 @@ class GpuReliefController(
                 summary = "Game GPU downscale requires Android 12+ (API 31+).",
             )
         }
-        val scaleArg = if (scale == "1.0") "disable" else scale
-        val cmd = "cmd game set --downscale $scaleArg $targetGamePackage"
-        val res = shizuku.execute(cmd)
+        val cmd = if (scale == "1.0") {
+            DeviceTurboController.buildRenderScaleResetCommandForApi(targetGamePackage, Build.VERSION.SDK_INT)
+        } else {
+            DeviceTurboController.buildRenderScaleCommandForApi(targetGamePackage, scale, null, Build.VERSION.SDK_INT)
+        }
+        val res = shell.execute(cmd)
         return if (res.success) {
             TurboOperationResult(
                 success = true,
@@ -207,7 +213,7 @@ class GpuReliefController(
         private const val KEY_ORIG_TRANSITION_SCALE = "orig_transition_scale"
         private const val KEY_ORIG_ANIMATOR_SCALE = "orig_animator_scale"
         private const val KEY_LAST_GAME_PKG = "last_game_pkg"
-        val VALID_DOWNSCALES = setOf("1.0", "0.85", "0.75")
+        val VALID_DOWNSCALES = setOf("1.0", "0.85", "0.75", "0.70")
 
         /**
          * Safely parses output of `settings get global <scale>` into a valid float string.
